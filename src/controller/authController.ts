@@ -8,6 +8,7 @@ import { AuthRequest } from '../middleware/auth';
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from '../utils/jwt';
 import { generateOTP, getOTPExpiry } from '../utils/otp';
 import { sendOTPEmail, sendPasswordResetOTPEmail } from '../services/emailService';
+import { getClientIp, isAllowedForEmployee } from '../utils/networkAccess';
 
 // ─── Cookie options ───────────────────────────────────────────────────────
 // `sameSite: 'none'` + `secure: true` is required for cross-site cookies
@@ -31,6 +32,11 @@ const REFRESH_COOKIE_OPTS = {
 
 const ACCESS_MAX_AGE = 15 * 60 * 1000;                 // 15 min
 const REFRESH_MAX_AGE = 7 * 24 * 60 * 60 * 1000;       // 7 days
+
+// Adjust if your User schema uses another property name for employee ID
+function extractEmpId(user: any): unknown {
+  return user?.empId ?? user?.employeeId ?? user?.empCode;
+}
 
 // ─── Forgot Password ──────────────────────────────────────────────────────
 export async function forgotPassword(req: AuthRequest, res: Response): Promise<void> {
@@ -507,6 +513,18 @@ export async function login(req: AuthRequest, res: Response) {
       });
     }
 
+    // ── 3b. Network / IP restriction for restricted employees ────────────
+    const empId = extractEmpId(user);
+    const clientIp = getClientIp(req);
+
+    if (!isAllowedForEmployee(empId, clientIp)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Login is only permitted from the authorized network.',
+        code: 'NETWORK_RESTRICTED',
+      });
+    }
+
     // ── 4. Success ───────────────────────────────────────────────────────
     user.lastLoginAt = new Date();
     await user.save();
@@ -612,6 +630,17 @@ export async function refreshToken(req: AuthRequest, res: Response) {
 export async function logout(req: AuthRequest, res: Response) {
   try {
     if (req.user) {
+      const empId = extractEmpId(req.user);
+      const clientIp = getClientIp(req);
+
+      if (!isAllowedForEmployee(empId, clientIp)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Logout is only permitted from the authorized network.',
+          code: 'NETWORK_RESTRICTED',
+        });
+      }
+
       const { markDeparture } = await import('../services/attendanceAutoService');
       await markDeparture(req.user);
     }
