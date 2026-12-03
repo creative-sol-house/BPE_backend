@@ -4,12 +4,12 @@ import Employee from './employee';
 import Holiday from './holiday';
 
 /* ══════════════════════════════════════════════════════════════
-   Constants (mirrored on the client in attendanceSessionApi.ts)
+   Constants
    ══════════════════════════════════════════════════════════════ */
 
-export const SLOT_INTERVAL_MIN = 30;   // one check-in slot every 30 min
-export const GRACE_MIN = 5;            // 5-min window to mark each slot
-export const BREAK_LIMIT_MIN = 75;     // 1 h 15 m total per day
+export const SLOT_INTERVAL_MIN = 30;
+export const GRACE_MIN = 5;
+export const BREAK_LIMIT_MIN = 60;   // ← was 75
 
 /* ══════════════════════════════════════════════════════════════
    Types
@@ -20,12 +20,21 @@ export type CheckInType =
   | 'missed'
   | 'break-start'
   | 'break-end'
-  | 'break';                            // slot fell inside a break
+  | 'break';
 
 export interface IBreakInterval {
   start: Date;
   end: Date | null;
+  /** Real measured duration in minutes (may exceed BREAK_LIMIT_MIN). */
   durationMin: number;
+  /** True when this break's duration exceeds BREAK_LIMIT_MIN. */
+  overLimit?: boolean;
+  /** Set when an admin overrides the duration manually. */
+  adjustedBy?: Types.ObjectId | null;
+  adjustedAt?: Date | null;
+  adjustmentNote?: string | null;
+  /** Reserved for the future Requests module. */
+  adjustmentRequested?: boolean;
 }
 
 export interface ICheckIn {
@@ -46,7 +55,6 @@ export interface IAttendanceSession extends Document {
 
   date: Date;
 
-  // Schedule grid
   scheduledStartAt: Date | null;
   scheduleIntervalMin: number;
 
@@ -61,6 +69,7 @@ export interface IAttendanceSession extends Document {
   missedCount: number;
 
   breaks: IBreakInterval[];
+  /** Capped total: never exceeds BREAK_LIMIT_MIN in the day total. */
   breakUsedMin: number;
 
   workedMin: number;
@@ -88,17 +97,24 @@ export interface IAttendanceSessionModel extends Model<IAttendanceSession> {
   startBreak(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   endBreak(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   endDay(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
-  /** @deprecated use backfillMissedSlots — kept for backward compatibility */
   markMissedCheckIns(userId: Types.ObjectId | string): Promise<void>;
   backfillMissedSlots(userId: Types.ObjectId | string): Promise<void>;
   getMonthlySummary(
     userId: Types.ObjectId | string,
     monthStart: Date
   ): Promise<SessionMonthlySummary>;
+  /** Admin-only: override a specific break's durationMin. */
+  adjustBreak(
+    userId: Types.ObjectId | string,
+    breakIndex: number,
+    durationMin: number,
+    admin: Types.ObjectId,
+    note?: string
+  ): Promise<IAttendanceSession>;
 }
 
 /* ══════════════════════════════════════════════════════════════
-   Helpers (pure)
+   Helpers
    ══════════════════════════════════════════════════════════════ */
 
 function normalizeDate(d: Date | string): Date {
@@ -110,10 +126,9 @@ function normalizeDate(d: Date | string): Date {
 
 function isWeekend(d: Date): boolean {
   const dow = d.getUTCDay();
-  return dow === 0 || dow === 6;
+  return dow === 0;   // Sunday only (Saturday = working day)
 }
 
-/** Build "today at HH:mm" as a UTC midnight-anchored Date. */
 function atTimeOnDate(dateUtcMidnight: Date, hhmm: string): Date {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm || '');
   const hour = m ? Number(m[1]) : 9;
@@ -131,9 +146,6 @@ function atTimeOnDate(dateUtcMidnight: Date, hhmm: string): Date {
   );
 }
 
-
-
-/** Is `t` strictly inside any break interval? (open breaks use `nowMs`) */
 function insideAnyBreak(breaks: IBreakInterval[], t: Date, nowMs: number): boolean {
   const ms = t.getTime();
   for (const b of breaks) {
@@ -144,7 +156,6 @@ function insideAnyBreak(breaks: IBreakInterval[], t: Date, nowMs: number): boole
   return false;
 }
 
-/** Has the slot been recorded as regular / missed / break already? */
 function isSlotRecorded(checkIns: ICheckIn[], slotMs: number): boolean {
   for (const c of checkIns) {
     if (
@@ -157,22 +168,35 @@ function isSlotRecorded(checkIns: ICheckIn[], slotMs: number): boolean {
   return false;
 }
 
-/**
- * Resolve the employee's assigned check-in time ("HH:mm").
- *
- * Employee model fields used:
- *   • standardCheckIn  — primary source ("09:00" / "12:00")
- *   • standardCheckOut — fallback if check-in is malformed
- * If neither parses, falls back to 09:00.
- */
 function resolveShiftStart(emp: any): string {
   const ci = typeof emp?.standardCheckIn === 'string' ? emp.standardCheckIn.trim() : '';
   if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(ci)) return ci;
 
   const co = typeof emp?.standardCheckOut === 'string' ? emp.standardCheckOut.trim() : '';
-  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(co)) return co; // last resort — still better than 9:00
+  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(co)) return co;
 
   return '09:00';
+}
+
+/** Recompute capped breakUsedMin from all break intervals. */
+function recomputeBreakTotals(session: IAttendanceSession): void {
+  const total = session.breaks.reduce(
+    (sum, b) => sum + Math.max(0, b.durationMin || 0),
+    0
+  );
+  session.breakUsedMin = Math.min(BREAK_LIMIT_MIN, total);
+
+  // Recompute workedMin if day ended
+  if (session.startAt && session.endAt) {
+    const totalMin = Math.max(
+      0,
+      Math.round(
+        (session.endAt.getTime() - session.startAt.getTime()) / 60_000
+      )
+    );
+    session.workedMin = Math.max(0, totalMin - session.breakUsedMin);
+    session.workedHours = Math.round((session.workedMin / 60) * 100) / 100;
+  }
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -184,6 +208,11 @@ const BreakIntervalSchema = new Schema<IBreakInterval>(
     start: { type: Date, required: true },
     end: { type: Date, default: null },
     durationMin: { type: Number, default: 0, min: 0 },
+    overLimit: { type: Boolean, default: false },
+    adjustedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    adjustedAt: { type: Date, default: null },
+    adjustmentNote: { type: String, default: null, maxlength: 500 },
+    adjustmentRequested: { type: Boolean, default: false },
   },
   { _id: false }
 );
@@ -211,25 +240,14 @@ const AttendanceSessionSchema = new Schema<
   IAttendanceSessionModel
 >(
   {
-    employee: {
-      type: Schema.Types.ObjectId,
-      ref: 'Employee',
-      required: true,
-      index: true,
-    },
-    user: {
-      type: Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
-      index: true,
-    },
+    employee: { type: Schema.Types.ObjectId, ref: 'Employee', required: true, index: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     employeeId: { type: String, required: true, trim: true },
     employeeName: { type: String, required: true, trim: true },
     department: { type: String, default: '', trim: true },
 
     date: { type: Date, required: true, index: true },
 
-    // Schedule grid
     scheduledStartAt: { type: Date, default: null },
     scheduleIntervalMin: { type: Number, default: SLOT_INTERVAL_MIN, min: 1 },
 
@@ -257,21 +275,13 @@ const AttendanceSessionSchema = new Schema<
   }
 );
 
-/* ── Indexes ──────────────────────────────────────────────────── */
 AttendanceSessionSchema.index({ user: 1, date: 1 }, { unique: true });
 AttendanceSessionSchema.index({ employee: 1, date: 1 });
 AttendanceSessionSchema.index({ date: -1, isActive: 1 });
 AttendanceSessionSchema.index({ employeeId: 1, date: -1 });
 
 /* ══════════════════════════════════════════════════════════════
-   STATIC: backfillMissedSlots
-
-   Walks the schedule grid from scheduledStartAt → (now − graceMs).
-   For each slot not yet recorded:
-     • inside a break   → push { type:'break',  status:'done'  }
-     • grace has closed → push { type:'missed', status:'missed' } + missedCount++
-   Idempotent. Also closes any open break whose end was never set
-   when a new day rolls over (defensive, harmless on same day).
+   STATIC: backfillMissedSlots  (unchanged logic)
    ══════════════════════════════════════════════════════════════ */
 
 AttendanceSessionSchema.statics.backfillMissedSlots = async function (
@@ -293,7 +303,6 @@ AttendanceSessionSchema.statics.backfillMissedSlots = async function (
   const graceMs = GRACE_MIN * 60_000;
   const nowMs = Date.now();
 
-  // Never auto-mark beyond the end of the day if the user ended it
   const cutoffMs = session.endAt
     ? Math.min(nowMs, new Date(session.endAt).getTime())
     : nowMs;
@@ -301,21 +310,19 @@ AttendanceSessionSchema.statics.backfillMissedSlots = async function (
   let cursor = new Date(session.scheduledStartAt).getTime();
   let dirty = false;
 
-  // Safety: cap at 24 h worth of slots (48 slots at 30 min)
-  const maxSlots = Math.ceil((24 * 60) / (session.scheduleIntervalMin || SLOT_INTERVAL_MIN));
+  const maxSlots = Math.ceil(
+    (24 * 60) / (session.scheduleIntervalMin || SLOT_INTERVAL_MIN)
+  );
 
   for (let i = 0; i < maxSlots; i++) {
     const slotMs = cursor;
     const graceCloseMs = slotMs + graceMs;
-
-    // Stop as soon as we reach a slot whose grace hasn't closed yet
     if (graceCloseMs > cutoffMs) break;
 
     if (!isSlotRecorded(session.checkIns, slotMs)) {
       const slotDate = new Date(slotMs);
 
       if (insideAnyBreak(session.breaks, slotDate, cutoffMs)) {
-        // Slot fell inside a break → record as break + work, not a miss
         session.checkIns.push({
           at: new Date(slotMs),
           scheduledFor: slotDate,
@@ -343,7 +350,6 @@ AttendanceSessionSchema.statics.backfillMissedSlots = async function (
   }
 };
 
-/** Alias kept for backward compatibility. */
 AttendanceSessionSchema.statics.markMissedCheckIns = async function (
   userId: Types.ObjectId | string
 ): Promise<void> {
@@ -352,11 +358,6 @@ AttendanceSessionSchema.statics.markMissedCheckIns = async function (
 
 /* ══════════════════════════════════════════════════════════════
    STATIC: startDay
-
-   • Anchors the grid to employee.standardCheckIn ("HH:mm")
-   • Idempotent: if today's session already started, returns it
-   • Immediately backfills expired slots so the client's
-     meta.nextSlotAt is accurate on first paint
    ══════════════════════════════════════════════════════════════ */
 
 AttendanceSessionSchema.statics.startDay = async function (
@@ -402,7 +403,6 @@ AttendanceSessionSchema.statics.startDay = async function (
       missedCount: 0,
     });
   } else {
-    // Only fill missing fields; never re-anchor an existing grid
     session.startAt = session.startAt ?? new Date();
     session.isActive = true;
     session.isWorkingDay = isWorkingDay;
@@ -411,9 +411,6 @@ AttendanceSessionSchema.statics.startDay = async function (
   }
 
   await session.save();
-
-  // Backfill already-expired slots (e.g. 12:00, 12:30, 13:00 when
-  // the employee starts at 13:12 with a 12:00 shift)
   await this.backfillMissedSlots(userId);
 
   return (await this.findById(session._id))!;
@@ -421,10 +418,6 @@ AttendanceSessionSchema.statics.startDay = async function (
 
 /* ══════════════════════════════════════════════════════════════
    STATIC: checkIn
-
-   Records at = now, scheduledFor = the currently-open slot.
-   Timestamp logic unchanged — only slots whose grace window
-   contains "now" are eligible.
    ══════════════════════════════════════════════════════════════ */
 
 AttendanceSessionSchema.statics.checkIn = async function (
@@ -447,35 +440,29 @@ AttendanceSessionSchema.statics.checkIn = async function (
     throw Object.assign(new Error('Session has no schedule anchor'), { status: 409 });
   }
 
-  // Finalize anything already expired first
   await this.backfillMissedSlots(userId);
-const fresh = await this.findById(session._id);
-if (!fresh) {
-  throw Object.assign(new Error('Session vanished'), { status: 404 });
-}
-// Narrow the nullable anchor — TS needs this even though `session`
-// was already checked, because `findById` re-types it as `Date | null`.
-if (!fresh.scheduledStartAt) {
-  throw Object.assign(new Error('Session has no schedule anchor'), {
-    status: 409,
-  });
-}
-const anchorMs = new Date(fresh.scheduledStartAt).getTime();
+  const fresh = await this.findById(session._id);
+  if (!fresh) {
+    throw Object.assign(new Error('Session vanished'), { status: 404 });
+  }
+  if (!fresh.scheduledStartAt) {
+    throw Object.assign(new Error('Session has no schedule anchor'), { status: 409 });
+  }
+  const anchorMs = new Date(fresh.scheduledStartAt).getTime();
 
-const intervalMs =
-  (fresh.scheduleIntervalMin || SLOT_INTERVAL_MIN) * 60_000;
-const graceMs = GRACE_MIN * 60_000;
-const nowMs = Date.now();
+  const intervalMs =
+    (fresh.scheduleIntervalMin || SLOT_INTERVAL_MIN) * 60_000;
+  const graceMs = GRACE_MIN * 60_000;
+  const nowMs = Date.now();
 
-// Find the slot whose grace window contains "now"
-let cursor = anchorMs;
+  let cursor = anchorMs;
   let openSlot: Date | null = null;
   const maxSlots = Math.ceil(
     (24 * 60) / (fresh.scheduleIntervalMin || SLOT_INTERVAL_MIN)
   );
 
   for (let i = 0; i < maxSlots; i++) {
-    if (cursor > nowMs) break; // future → stop
+    if (cursor > nowMs) break;
     const graceCloseMs = cursor + graceMs;
 
     if (nowMs <= graceCloseMs) {
@@ -483,7 +470,7 @@ let cursor = anchorMs;
       const recorded = isSlotRecorded(fresh.checkIns, cursor);
       const onBreak = insideAnyBreak(fresh.breaks, slotDate, nowMs);
       if (!recorded && !onBreak) openSlot = slotDate;
-      break; // only the first slot at/after now matters
+      break;
     }
     cursor += intervalMs;
   }
@@ -535,7 +522,6 @@ AttendanceSessionSchema.statics.startBreak = async function (
     throw Object.assign(new Error('Break limit reached'), { status: 409 });
   }
 
-  // Finalize any slot whose grace closed before this break
   await this.backfillMissedSlots(userId);
 
   const fresh = await this.findById(session._id);
@@ -544,7 +530,16 @@ AttendanceSessionSchema.statics.startBreak = async function (
   }
 
   const now = new Date();
-  fresh.breaks.push({ start: now, end: null, durationMin: 0 });
+  fresh.breaks.push({
+    start: now,
+    end: null,
+    durationMin: 0,
+    overLimit: false,
+    adjustedBy: null,
+    adjustedAt: null,
+    adjustmentNote: null,
+    adjustmentRequested: false,
+  });
   fresh.checkIns.push({
     at: now,
     scheduledFor: now,
@@ -560,6 +555,11 @@ AttendanceSessionSchema.statics.startBreak = async function (
 
 /* ══════════════════════════════════════════════════════════════
    STATIC: endBreak
+   ─────────────────────────────────────────────────────────────
+   Always closes the open break. Stores the REAL duration on the
+   interval, but caps the day-total at BREAK_LIMIT_MIN. Over-limit
+   breaks are flagged so the UI can show a warning + "request
+   adjustment" CTA.
    ══════════════════════════════════════════════════════════════ */
 
 AttendanceSessionSchema.statics.endBreak = async function (
@@ -582,15 +582,14 @@ AttendanceSessionSchema.statics.endBreak = async function (
   }
 
   const now = new Date();
-  openBreak.end = now;
-  openBreak.durationMin = Math.max(
+  const realDurationMin = Math.max(
     0,
     Math.round((now.getTime() - new Date(openBreak.start).getTime()) / 60_000)
   );
-  session.breakUsedMin = Math.min(
-    BREAK_LIMIT_MIN,
-    session.breakUsedMin + openBreak.durationMin
-  );
+
+  openBreak.end = now;
+  openBreak.durationMin = realDurationMin;
+  openBreak.overLimit = realDurationMin > BREAK_LIMIT_MIN;
 
   session.checkIns.push({
     at: now,
@@ -601,9 +600,11 @@ AttendanceSessionSchema.statics.endBreak = async function (
 
   session.markModified('breaks');
   session.markModified('checkIns');
-  await session.save();
 
-  // Auto-mark any slot that fell inside the break as type:'break'
+  // Recompute capped total across ALL breaks
+  recomputeBreakTotals(session);
+
+  await session.save();
   await this.backfillMissedSlots(userId);
 
   return (await this.findById(session._id))!;
@@ -627,7 +628,6 @@ AttendanceSessionSchema.statics.endDay = async function (
     throw Object.assign(new Error('No active session'), { status: 404 });
   }
 
-  // Finalize expired slots so missedCount is accurate at end of day
   await this.backfillMissedSlots(userId);
 
   const fresh = await this.findById(session._id);
@@ -635,19 +635,17 @@ AttendanceSessionSchema.statics.endDay = async function (
     throw Object.assign(new Error('Session vanished'), { status: 404 });
   }
 
-  // Close any open break
+  // Close any open break — cap its real duration the same way
   const openBreak = fresh.breaks.find((b) => !b.end);
   if (openBreak) {
     const now = new Date();
-    openBreak.end = now;
-    openBreak.durationMin = Math.max(
+    const realDurationMin = Math.max(
       0,
       Math.round((now.getTime() - new Date(openBreak.start).getTime()) / 60_000)
     );
-    fresh.breakUsedMin = Math.min(
-      BREAK_LIMIT_MIN,
-      fresh.breakUsedMin + openBreak.durationMin
-    );
+    openBreak.end = now;
+    openBreak.durationMin = realDurationMin;
+    openBreak.overLimit = realDurationMin > BREAK_LIMIT_MIN;
     fresh.markModified('breaks');
   }
 
@@ -655,19 +653,53 @@ AttendanceSessionSchema.statics.endDay = async function (
   fresh.endAt = now;
   fresh.isActive = false;
 
-  if (fresh.startAt) {
-    const totalMin = Math.max(
-      0,
-      Math.round(
-        (now.getTime() - new Date(fresh.startAt).getTime()) / 60_000
-      )
-    );
-    fresh.workedMin = Math.max(0, totalMin - fresh.breakUsedMin);
-    fresh.workedHours = Math.round((fresh.workedMin / 60) * 100) / 100;
-  }
+  recomputeBreakTotals(fresh);
 
   await fresh.save();
   return fresh;
+};
+
+/* ══════════════════════════════════════════════════════════════
+   STATIC: adjustBreak  (admin override)
+   ══════════════════════════════════════════════════════════════ */
+
+AttendanceSessionSchema.statics.adjustBreak = async function (
+  userId: Types.ObjectId | string,
+  breakIndex: number,
+  durationMin: number,
+  admin: Types.ObjectId,
+  note?: string
+): Promise<IAttendanceSession> {
+  const today = normalizeDate(new Date());
+
+  const session = await this.findOne({
+    user: userId,
+    date: today,
+    isDeleted: false,
+  });
+  if (!session) {
+    throw Object.assign(new Error('Session not found'), { status: 404 });
+  }
+  if (breakIndex < 0 || breakIndex >= session.breaks.length) {
+    throw Object.assign(new Error('Break index out of range'), { status: 400 });
+  }
+  if (!Number.isFinite(durationMin) || durationMin < 0) {
+    throw Object.assign(new Error('durationMin must be >= 0'), { status: 400 });
+  }
+
+  const b = session.breaks[breakIndex];
+  b.durationMin = Math.round(durationMin);
+  b.overLimit = b.durationMin > BREAK_LIMIT_MIN;
+  b.adjustedBy = admin;
+  b.adjustedAt = new Date();
+  b.adjustmentNote = note ?? null;
+  b.adjustmentRequested = false;
+
+  session.markModified('breaks');
+  recomputeBreakTotals(session);
+
+  await session.save();
+  return session;
 };
 
 /* ══════════════════════════════════════════════════════════════

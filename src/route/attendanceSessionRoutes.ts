@@ -16,7 +16,14 @@ router.post  ('/me/start',        ctrl.startMyDay);
 router.post  ('/me/check-in',     ctrl.checkIn);
 router.post  ('/me/break/start',  ctrl.startBreak);
 router.post  ('/me/break/end',    ctrl.endBreak);
+// routes/attendanceSessionRoutes.ts  (add this line)
+router.patch(
+  '/:id/breaks/:breakIndex',
+ 
+  ctrl.adjustBreakDuration
+);
 router.post  ('/me/end',          ctrl.endMyDay);
+
 
 // ── Admin (requireAdmin inside controller) ──────────────────
 

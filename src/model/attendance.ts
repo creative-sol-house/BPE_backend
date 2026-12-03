@@ -1,7 +1,7 @@
 // model/attendance.ts
 import mongoose, { Document, Schema, Types, Model } from 'mongoose';
 
-export type AttendanceStatus =
+export type AttendanceStatus = 
   | 'present' | 'absent' | 'late' | 'half_day' | 'leave' 
   | 'holiday' | 'weekend'
   | 'wfh';                       // ← add

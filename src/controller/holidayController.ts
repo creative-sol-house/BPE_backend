@@ -6,6 +6,23 @@ import Holiday, {
 } from '../model/holiday';
 import { AuthRequest } from '../middleware/auth';
 
+/* ───────────── helpers ───────────── */
+
+/** Returns true if the given date is a Saturday (UTC). */
+function isSaturdayUTC(d: Date): boolean {
+  return d.getUTCDay() === 6;
+}
+
+/** Normalize to UTC midnight. */
+function utcMidnight(d: Date | string): Date {
+  const x = new Date(d);
+  return new Date(
+    Date.UTC(x.getUTCFullYear(), x.getUTCMonth(), x.getUTCDate())
+  );
+}
+
+/* ───────────── CRUD ───────────── */
+
 export async function listHolidays(
   req: AuthRequest,
   res: Response
@@ -72,7 +89,7 @@ export async function createHoliday(
       return;
     }
 
-    // Validate pattern-specific fields
+    // ── Pattern-specific validation ──────────────────────────────
     if (pattern === 'once' && !date) {
       res.status(400).json({ success: false, message: 'date is required for "once"' });
       return;
@@ -105,7 +122,25 @@ export async function createHoliday(
       });
       return;
     }
+    if (pattern === 'alt_saturday') {
+      if (!anchorDate) {
+        res.status(400).json({
+          success: false,
+          message: 'anchorDate is required for alt_saturday (pick one Saturday that is OFF)',
+        });
+        return;
+      }
+      const a = utcMidnight(anchorDate);
+      if (!isSaturdayUTC(a)) {
+        res.status(400).json({
+          success: false,
+          message: 'anchorDate must be a Saturday',
+        });
+        return;
+      }
+    }
 
+    // ── Build payload ────────────────────────────────────────────
     const payload: any = {
       name: String(name).trim(),
       description: description || undefined,
@@ -115,14 +150,15 @@ export async function createHoliday(
       isDeleted: false,
     };
 
-    if (pattern === 'once') payload.date = new Date(date);
+    if (pattern === 'once') payload.date = utcMidnight(date);
     if (pattern === 'weekly' || pattern === 'biweekly') payload.weekday = weekday;
-    if (pattern === 'biweekly') payload.anchorDate = new Date(anchorDate);
+    if (pattern === 'biweekly') payload.anchorDate = utcMidnight(anchorDate);
     if (pattern === 'monthly') payload.dayOfMonth = dayOfMonth;
     if (pattern === 'yearly') {
       payload.month = month;
       payload.day = day;
     }
+    if (pattern === 'alt_saturday') payload.anchorDate = utcMidnight(anchorDate);
 
     const holiday = await Holiday.create(payload);
 
@@ -166,13 +202,33 @@ export async function updateHoliday(
     if (pattern !== undefined && HOLIDAY_PATTERNS.includes(pattern)) {
       h.pattern = pattern;
     }
-    if (date !== undefined) h.date = date ? new Date(date) : undefined;
+    if (date !== undefined) h.date = date ? utcMidnight(date) : undefined;
     if (weekday !== undefined) h.weekday = weekday;
-    if (anchorDate !== undefined) h.anchorDate = anchorDate ? new Date(anchorDate) : undefined;
+    if (anchorDate !== undefined) {
+      h.anchorDate = anchorDate ? utcMidnight(anchorDate) : undefined;
+    }
     if (dayOfMonth !== undefined) h.dayOfMonth = dayOfMonth;
     if (month !== undefined) h.month = month;
     if (day !== undefined) h.day = day;
     if (isActive !== undefined) h.isActive = Boolean(isActive);
+
+    // Re-validate alt_saturday if it's the final pattern
+    if (h.pattern === 'alt_saturday') {
+      if (!h.anchorDate) {
+        res.status(400).json({
+          success: false,
+          message: 'anchorDate is required for alt_saturday',
+        });
+        return;
+      }
+      if (!isSaturdayUTC(new Date(h.anchorDate))) {
+        res.status(400).json({
+          success: false,
+          message: 'anchorDate must be a Saturday',
+        });
+        return;
+      }
+    }
 
     await h.save();
     res.json({ success: true, message: 'Holiday updated', data: h });
@@ -201,7 +257,6 @@ export async function deleteHoliday(
   }
 }
 
-/** Preview which days match a holiday within a range. Handy for the UI. */
 export async function previewHolidayDates(
   req: AuthRequest,
   res: Response
@@ -244,5 +299,4 @@ export async function previewHolidayDates(
     console.error('previewHolidayDates error:', err);
     res.status(500).json({ success: false, message: err.message });
   }
-} 
-
+}

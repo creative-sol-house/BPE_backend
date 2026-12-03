@@ -893,7 +893,7 @@ export async function getMyMonthly(
         d
       ).padStart(2, '0')}`;
       const dow = dt.getUTCDay();
-      const weekend = dow === 0 || dow === 6;
+      const weekend = dow === 0 
       const holidayName = holidayMap.get(key) || null;
       const record = recordMap.get(key) || null;
 
@@ -1130,7 +1130,7 @@ export async function getEmployeeMonthlyAttendance(
         d
       ).padStart(2, '0')}`;
       const dow = dt.getUTCDay();
-      const weekend = dow === 0 || dow === 6;
+      const weekend = dow === 0 
       const holidayName = holidayMap.get(key) || null;
       const record = recordMap.get(key) || null;
 

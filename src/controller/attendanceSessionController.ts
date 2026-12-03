@@ -16,14 +16,10 @@ async function resolveMyEmployee(userId: any) {
   return Employee.findOne({ user: userId, isDeleted: false });
 }
 
-async function isAdmin(req: AuthRequest): Promise<boolean> {
-  if (!req.user) return false;
-  if (req.user.isMainAdmin) return true;
-  return req.user.can('attendance', 'view');
-}
-
 async function requireAdmin(req: AuthRequest): Promise<boolean> {
-  const ok = await isAdmin(req);
+  if (!req.user) throw Object.assign(new Error('Not authenticated'), { status: 401 });
+  if (req.user.isMainAdmin) return true;
+  const ok = req.user.can('attendance', 'view');
   if (!ok) throw Object.assign(new Error('Admin access required'), { status: 403 });
   return true;
 }
@@ -34,13 +30,6 @@ function fail(res: Response, err: any) {
   res.status(status).json({ success: false, message: err?.message ?? 'Server error' });
 }
 
-/**
- * Compute the next assignable slot:
- *   – skip recorded slots (regular / missed / break)
- *   – skip slots that fall strictly inside a break
- *   – skip slots whose 5-min grace has already closed (defensive)
- * Returns the first slot that is either currently within grace, or in the future.
- */
 function computeNextSlot(session: any): Date | null {
   if (!session?.scheduledStartAt) return null;
 
@@ -72,31 +61,42 @@ function computeNextSlot(session: any): Date | null {
     const slotDate = new Date(slotMs);
     const graceCloseMs = slotMs + graceMs;
 
-    // Already recorded → skip
-    if (recorded.has(slotMs)) {
-      cursor += intervalMs;
-      continue;
-    }
-    // Inside a break → skip (won't be markable as a regular check-in)
-    if (insideBreak(slotDate)) {
-      cursor += intervalMs;
-      continue;
-    }
-    // Defensive: grace already closed but not backfilled yet → skip
-    if (graceCloseMs <= nowMs) {
-      cursor += intervalMs;
-      continue;
-    }
+    if (recorded.has(slotMs)) { cursor += intervalMs; continue; }
+    if (insideBreak(slotDate)) { cursor += intervalMs; continue; }
+    if (graceCloseMs <= nowMs) { cursor += intervalMs; continue; }
     return slotDate;
   }
   return null;
+}
+
+/** Add derived flags to break list for UI. */
+function decorateBreaks(session: any) {
+  const breaks = (session?.breaks || []).map((b: any, idx: number) => ({
+    ...(typeof b.toObject === 'function' ? b.toObject() : b),
+    index: idx,
+    isOpen: !b.end,
+    overLimit:
+      typeof b.overLimit === 'boolean'
+        ? b.overLimit
+        : (b.durationMin || 0) > BREAK_LIMIT_MIN,
+  }));
+
+  const realTotal = breaks.reduce(
+    (s: number, b: any) => s + (b.durationMin || 0),
+    0
+  );
+  const cappedTotal = Math.min(BREAK_LIMIT_MIN, realTotal);
+  const needsAdjustment =
+    breaks.some((b: any) => b.overLimit) ||
+    realTotal > BREAK_LIMIT_MIN;
+
+  return { breaks, realTotal, cappedTotal, needsAdjustment };
 }
 
 /* ══════════════════════════════════════════════════════════════
    SELF-SERVICE
    ══════════════════════════════════════════════════════════════ */
 
-// POST /api/attendance-session/me/start
 export async function startMyDay(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -104,8 +104,6 @@ export async function startMyDay(req: AuthRequest, res: Response): Promise<void>
     const emp = await resolveMyEmployee(req.user._id);
     if (!emp) return void res.status(404).json({ success: false, message: 'No employee record linked' });
 
-    // startDay anchors to the employee's assigned check-in time and
-    // backfills every already-expired slot (12:00, 12:30, 1:00 if now 1:12 & shift=12:00).
     const session = await AttendanceSession.startDay(req.user._id);
 
     res.json({
@@ -115,6 +113,7 @@ export async function startMyDay(req: AuthRequest, res: Response): Promise<void>
       meta: {
         scheduleIntervalMin: session.scheduleIntervalMin || SLOT_INTERVAL_MIN,
         graceMin: GRACE_MIN,
+        breakLimitMin: BREAK_LIMIT_MIN,
         scheduledStartAt: session.scheduledStartAt,
         nextSlotAt: computeNextSlot(session),
       },
@@ -124,7 +123,6 @@ export async function startMyDay(req: AuthRequest, res: Response): Promise<void>
   }
 }
 
-// POST /api/attendance-session/me/check-in
 export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -154,7 +152,6 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
   }
 }
 
-// POST /api/attendance-session/me/break/start
 export async function startBreak(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -163,8 +160,7 @@ export async function startBreak(req: AuthRequest, res: Response): Promise<void>
     if (!emp) return void res.status(404).json({ success: false, message: 'No employee record linked' });
 
     const session = await AttendanceSession.startBreak(req.user._id);
-
-    const openBreak = session.breaks.find((b) => !b.end) ?? null;
+    const decorated = decorateBreaks(session);
 
     res.json({
       success: true,
@@ -173,13 +169,19 @@ export async function startBreak(req: AuthRequest, res: Response): Promise<void>
         breakUsedMin: session.breakUsedMin,
         breakLimitMin: BREAK_LIMIT_MIN,
         remainingBreakMin: Math.max(0, BREAK_LIMIT_MIN - session.breakUsedMin),
-        activeBreak: openBreak,
-        breaks: session.breaks,
+        activeBreak: session.breaks.find((b) => !b.end) ?? null,
+        breaks: decorated.breaks,
+        realBreakTotalMin: decorated.realTotal,
+        needsAdjustment: decorated.needsAdjustment,
         breakStartMarker:
           session.checkIns.find(
             (c) =>
               c.type === 'break-start' &&
-              (!openBreak || c.at.getTime() === openBreak.start.getTime())
+              (!session.breaks.find((b) => !b.end) ||
+                c.at.getTime() ===
+                  new Date(
+                    session.breaks.find((b) => !b.end)!.start
+                  ).getTime())
           ) ?? null,
         nextSlotAt: computeNextSlot(session),
       },
@@ -189,7 +191,6 @@ export async function startBreak(req: AuthRequest, res: Response): Promise<void>
   }
 }
 
-// POST /api/attendance-session/me/break/end
 export async function endBreak(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -197,22 +198,34 @@ export async function endBreak(req: AuthRequest, res: Response): Promise<void> {
     const emp = await resolveMyEmployee(req.user._id);
     if (!emp) return void res.status(404).json({ success: false, message: 'No employee record linked' });
 
-    // endBreak backfills slots inside the break → type:'break', then returns fresh doc
     const session = await AttendanceSession.endBreak(req.user._id);
+    const decorated = decorateBreaks(session);
 
     const breakEndMarker =
       [...session.checkIns]
         .filter((c) => c.type === 'break-end')
         .sort((a, b) => b.at.getTime() - a.at.getTime())[0] ?? null;
 
+    const lastBreak = session.breaks[session.breaks.length - 1];
+
     res.json({
       success: true,
       message: 'Break ended',
       data: {
-        breakUsedMin: session.breakUsedMin,
+        breakUsedMin: session.breakUsedMin,          // capped
         breakLimitMin: BREAK_LIMIT_MIN,
         remainingBreakMin: Math.max(0, BREAK_LIMIT_MIN - session.breakUsedMin),
-        breaks: session.breaks,
+        realBreakTotalMin: decorated.realTotal,      // uncapped sum
+        breaks: decorated.breaks,
+        lastBreak: lastBreak
+          ? {
+              start: lastBreak.start,
+              end: lastBreak.end,
+              durationMin: lastBreak.durationMin,
+              overLimit: !!lastBreak.overLimit,
+            }
+          : null,
+        needsAdjustment: decorated.needsAdjustment,
         breakEndMarker,
         nextSlotAt: computeNextSlot(session),
         scheduleIntervalMin: session.scheduleIntervalMin || SLOT_INTERVAL_MIN,
@@ -223,7 +236,6 @@ export async function endBreak(req: AuthRequest, res: Response): Promise<void> {
   }
 }
 
-// POST /api/attendance-session/me/end
 export async function endMyDay(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -232,6 +244,7 @@ export async function endMyDay(req: AuthRequest, res: Response): Promise<void> {
     if (!emp) return void res.status(404).json({ success: false, message: 'No employee record linked' });
 
     const session = await AttendanceSession.endDay(req.user._id);
+    const decorated = decorateBreaks(session);
 
     res.json({
       success: true,
@@ -242,9 +255,11 @@ export async function endMyDay(req: AuthRequest, res: Response): Promise<void> {
         workedMin: session.workedMin,
         workedHours: session.workedHours,
         breakUsedMin: session.breakUsedMin,
+        realBreakTotalMin: decorated.realTotal,
+        needsAdjustment: decorated.needsAdjustment,
         checkInCount: session.checkInCount,
         missedCount: session.missedCount,
-        breaks: session.breaks,
+        breaks: decorated.breaks,
       },
     });
   } catch (err: any) {
@@ -252,7 +267,6 @@ export async function endMyDay(req: AuthRequest, res: Response): Promise<void> {
   }
 }
 
-// GET /api/attendance-session/me/today
 export async function getMyToday(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -260,7 +274,6 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
     const emp = await resolveMyEmployee(req.user._id);
     if (!emp) return void res.status(404).json({ success: false, message: 'No employee record linked' });
 
-    // Backfill every expired slot (missed / break-overlap) before responding
     await AttendanceSession.backfillMissedSlots(req.user._id);
 
     const today = AttendanceSession.normalizeDate(new Date());
@@ -271,6 +284,9 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
     });
 
     const onBreak = session ? session.breaks.some((b) => !b.end) : false;
+    const decorated = session
+      ? decorateBreaks(session)
+      : { breaks: [], realTotal: 0, cappedTotal: 0, needsAdjustment: false };
 
     res.json({
       success: true,
@@ -283,6 +299,9 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
         remainingBreakMin: session
           ? Math.max(0, BREAK_LIMIT_MIN - session.breakUsedMin)
           : BREAK_LIMIT_MIN,
+        realBreakTotalMin: decorated.realTotal,
+        needsAdjustment: decorated.needsAdjustment,
+        breaksDecorated: decorated.breaks,
         canCheckIn: session
           ? session.isWorkingDay && session.isActive && !session.endAt && !onBreak
           : false,
@@ -293,6 +312,7 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
             session.breakUsedMin < BREAK_LIMIT_MIN &&
             !onBreak
           : false,
+        canEndBreak: onBreak,   // ← always allowed when on break, even over limit
         onBreak,
         isWorkingDay: session ? session.isWorkingDay : true,
         nextSlotAt: session ? computeNextSlot(session) : null,
@@ -305,7 +325,6 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
   }
 }
 
-// GET /api/attendance-session/me/day?date=YYYY-MM-DD
 export async function getMyDay(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -331,7 +350,6 @@ export async function getMyDay(req: AuthRequest, res: Response): Promise<void> {
   }
 }
 
-// GET /api/attendance-session/me/monthly?year=2025&month=0
 export async function getMyMonthly(req: AuthRequest, res: Response): Promise<void> {
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
@@ -362,21 +380,13 @@ export async function getMyMonthly(req: AuthRequest, res: Response): Promise<voi
    ADMIN
    ══════════════════════════════════════════════════════════════ */
 
-// GET /api/attendance-session?...
 export async function listSessions(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
 
     const {
-      date,
-      from,
-      to,
-      employeeId,
-      department,
-      search,
-      active,
-      page = '1',
-      limit = '50',
+      date, from, to, employeeId, department, search, active,
+      page = '1', limit = '50',
     } = req.query;
 
     const filter: any = { isDeleted: false };
@@ -424,7 +434,6 @@ export async function listSessions(req: AuthRequest, res: Response): Promise<voi
   }
 }
 
-// GET /api/attendance-session/:id
 export async function getSession(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
@@ -432,13 +441,21 @@ export async function getSession(req: AuthRequest, res: Response): Promise<void>
     if (!rec || rec.isDeleted) {
       return void res.status(404).json({ success: false, message: 'Session not found' });
     }
-    res.json({ success: true, data: rec });
+    const decorated = decorateBreaks(rec);
+    res.json({
+      success: true,
+      data: {
+        ...rec.toObject(),
+        breaks: decorated.breaks,
+        realBreakTotalMin: decorated.realTotal,
+        needsAdjustment: decorated.needsAdjustment,
+      },
+    });
   } catch (err: any) {
     fail(res, err);
   }
 }
 
-// GET /api/attendance-session/employee/:employeeId/monthly?year=&month=
 export async function getEmployeeMonthly(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
@@ -483,7 +500,6 @@ export async function getEmployeeMonthly(req: AuthRequest, res: Response): Promi
   }
 }
 
-// GET /api/attendance-session/stats?date=YYYY-MM-DD
 export async function getDayStats(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
@@ -539,7 +555,6 @@ export async function getDayStats(req: AuthRequest, res: Response): Promise<void
   }
 }
 
-// POST /api/attendance-session/:id/force-end
 export async function forceEndSession(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
@@ -561,7 +576,6 @@ export async function forceEndSession(req: AuthRequest, res: Response): Promise<
   }
 }
 
-// POST /api/attendance-session/:id/reset
 export async function resetSession(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
@@ -578,7 +592,66 @@ export async function resetSession(req: AuthRequest, res: Response): Promise<voi
   }
 }
 
-// POST /api/attendance-session/:id/adjust-break
+/* ══════════════════════════════════════════════════════════════
+   ADMIN — Adjust a single break's duration
+   PATCH /api/attendance-session/:id/breaks/:breakIndex
+   body: { durationMin: number, note?: string }
+   ══════════════════════════════════════════════════════════════ */
+
+export async function adjustBreakDuration(
+  req: AuthRequest,
+  res: Response
+): Promise<void> {
+  try {
+    await requireAdmin(req);
+
+    const rec = await AttendanceSession.findById(req.params.id);
+    if (!rec || rec.isDeleted) {
+      return void res.status(404).json({ success: false, message: 'Session not found' });
+    }
+
+    const breakIndex = Number(req.params.breakIndex);
+    if (!Number.isInteger(breakIndex)) {
+      return void res.status(400).json({ success: false, message: 'Invalid breakIndex' });
+    }
+
+    const raw = req.body?.durationMin;
+    const durationMin = Number(raw);
+    if (!Number.isFinite(durationMin) || durationMin < 0 || durationMin > 24 * 60) {
+      return void res.status(400).json({
+        success: false,
+        message: 'durationMin must be 0–1440',
+      });
+    }
+
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
+
+    const updated = await AttendanceSession.adjustBreak(
+      rec.user,
+      breakIndex,
+      durationMin,
+      req.user!._id,
+      note
+    );
+
+    const decorated = decorateBreaks(updated);
+
+    res.json({
+      success: true,
+      message: 'Break adjusted',
+      data: {
+        ...updated.toObject(),
+        breaks: decorated.breaks,
+        realBreakTotalMin: decorated.realTotal,
+        needsAdjustment: decorated.needsAdjustment,
+      },
+    });
+  } catch (err: any) {
+    fail(res, err);
+  }
+}
+
+/** Kept: legacy "adjust total" — recomputes capped total only. */
 export async function adjustBreak(req: AuthRequest, res: Response): Promise<void> {
   try {
     await requireAdmin(req);
@@ -598,7 +671,10 @@ export async function adjustBreak(req: AuthRequest, res: Response): Promise<void
 
     rec.breakUsedMin = value;
     if (rec.endAt && rec.startAt) {
-      const totalMin = Math.max(0, Math.round((rec.endAt.getTime() - rec.startAt.getTime()) / 60_000));
+      const totalMin = Math.max(
+        0,
+        Math.round((rec.endAt.getTime() - rec.startAt.getTime()) / 60_000)
+      );
       rec.workedMin = Math.max(0, totalMin - rec.breakUsedMin);
       rec.workedHours = Math.round((rec.workedMin / 60) * 100) / 100;
     }

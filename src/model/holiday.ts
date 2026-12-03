@@ -2,11 +2,12 @@
 import mongoose, { Document, Schema, Model } from 'mongoose';
 
 export type HolidayPattern =
-  | 'once'         // one specific date
-  | 'weekly'       // same weekday every week
-  | 'biweekly'     // same weekday every 2 weeks (from a start date)
-  | 'monthly'      // same day-of-month every month
-  | 'yearly';      // same month+day every year
+  | 'once'
+  | 'weekly'
+  | 'biweekly'
+  | 'monthly'
+  | 'yearly'
+  | 'alt_saturday';   // ← every other Saturday from anchorDate is OFF
 
 export const HOLIDAY_PATTERNS: HolidayPattern[] = [
   'once',
@@ -14,6 +15,7 @@ export const HOLIDAY_PATTERNS: HolidayPattern[] = [
   'biweekly',
   'monthly',
   'yearly',
+  'alt_saturday',
 ];
 
 export interface IHoliday extends Document {
@@ -30,7 +32,11 @@ export interface IHoliday extends Document {
   /** For weekly / biweekly — weekday 0-6 (0=Sun). */
   weekday?: number;
 
-  /** For biweekly — anchor date so we can compute the 2-week cycle. */
+  /**
+   * For 'biweekly'  — anchor date so we can compute the 2-week cycle.
+   * For 'alt_saturday' — anchor must be a Saturday that is an OFF day.
+   *   Every 14 days from this anchor is also OFF.
+   */
   anchorDate?: Date;
 
   /** For monthly — day of month (1-31). */
@@ -50,9 +56,7 @@ export interface IHoliday extends Document {
 }
 
 export interface IHolidayModel extends Model<IHoliday> {
-  /** Does this holiday apply on the given date? */
   matchesDate(holiday: IHoliday, date: Date): boolean;
-  /** All holidays matching a date. */
   forDate(date: Date): Promise<IHoliday[]>;
 }
 
@@ -107,6 +111,7 @@ holidaySchema.statics.matchesDate = function (
         hd.getUTCDate() === day
       );
     }
+
     case 'weekly':
       return holiday.weekday === dow;
 
@@ -114,12 +119,11 @@ holidaySchema.statics.matchesDate = function (
       if (holiday.weekday !== dow) return false;
       if (!holiday.anchorDate) return false;
       const anchor = new Date(holiday.anchorDate);
-      // align both to midnight UTC
       anchor.setUTCHours(0, 0, 0, 0);
       const target = new Date(d);
       target.setUTCHours(0, 0, 0, 0);
       const diffDays = Math.round(
-        (target.getTime() - anchor.getTime()) / (1000 * 60 * 60 * 24)
+        (target.getTime() - anchor.getTime()) / 86_400_000
       );
       if (diffDays < 0) return false;
       return diffDays % 14 === 0;
@@ -130,6 +134,31 @@ holidaySchema.statics.matchesDate = function (
 
     case 'yearly':
       return holiday.month === m && holiday.day === day;
+
+    case 'alt_saturday': {
+      // Must be a Saturday.
+      if (dow !== 6) return false;
+      if (!holiday.anchorDate) return false;
+
+      const anchor = new Date(holiday.anchorDate);
+      anchor.setUTCHours(0, 0, 0, 0);
+
+      // Anchor itself must be a Saturday — otherwise no match.
+      if (anchor.getUTCDay() !== 6) return false;
+
+      const target = new Date(d);
+      target.setUTCHours(0, 0, 0, 0);
+
+      const diffDays = Math.round(
+        (target.getTime() - anchor.getTime()) / 86_400_000
+      );
+
+      // Only forward from anchor.
+      if (diffDays < 0) return false;
+
+      // Every 14 days (2 weeks) from anchor → OFF.
+      return diffDays % 14 === 0;
+    }
 
     default:
       return false;
