@@ -521,6 +521,17 @@ export async function login(req: AuthRequest, res: Response) {
     const empId = extractEmpId(user);
     const userId = extractUserId(user);
     const clientIp = getClientIp(req);
+    
+ 
+
+console.log('[IP CHECK]', {
+  userId: String(userId),
+  empId,
+  clientIp,
+  xForwardedFor: req.headers['x-forwarded-for'],
+  xRealIp: req.headers['x-real-ip'],
+  vercelForwardedFor: req.headers['x-vercel-forwarded-for'],
+});
 
     if (!isAllowedForEmployee(empId, clientIp, userId)) {
       return res.status(403).json({
