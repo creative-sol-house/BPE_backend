@@ -5,6 +5,10 @@ const RESTRICTED_EMP_IPS: Record<string, string[]> = {
   'EMP-00005': ['119.73.101.164'],
 };
 
+const RESTRICTED_USER_IPS: Record<string, string[]> = {
+  '6af4666c6b9d5e87922f2d8f': ['YOUR_TARGET_IP_HERE'],
+};
+
 export function normalizeIp(rawIp?: string | null): string {
   if (!rawIp) return '';
   let ip = rawIp.trim();
@@ -47,7 +51,32 @@ export function getClientIp(req: Request): string {
   return normalizeIp(req.ip || req.socket?.remoteAddress);
 }
 
-export function isAllowedForEmployee(empId: unknown, clientIp: string): boolean {
+function isIpInAllowlist(allowedIps: string[] | undefined, clientIp: string): boolean {
+  if (!allowedIps || allowedIps.length === 0) {
+    return true;
+  }
+
+  const normalizedClientIp = normalizeIp(clientIp);
+  return allowedIps
+    .map(normalizeIp)
+    .filter((ip) => ip.length > 0 && ip !== 'YOUR_TARGET_IP_HERE')
+    .includes(normalizedClientIp);
+}
+
+export function isAllowedForEmployee(
+  empId: unknown,
+  clientIp: string,
+  userId?: unknown
+): boolean {
+  const normalizedUserId = userId ? String(userId).trim().toLowerCase() : '';
+  const hasUserRestriction =
+    Boolean(normalizedUserId) &&
+    Object.prototype.hasOwnProperty.call(RESTRICTED_USER_IPS, normalizedUserId);
+
+  if (hasUserRestriction && !isIpInAllowlist(RESTRICTED_USER_IPS[normalizedUserId], clientIp)) {
+    return false;
+  }
+
   if (!empId) return true;
   const normalizedEmpId = String(empId).trim().toUpperCase();
   const allowedIps = RESTRICTED_EMP_IPS[normalizedEmpId];
@@ -57,5 +86,5 @@ export function isAllowedForEmployee(empId: unknown, clientIp: string): boolean 
     return true;
   }
 
-  return allowedIps.map(normalizeIp).includes(normalizeIp(clientIp));
+  return isIpInAllowlist(allowedIps, clientIp);
 }

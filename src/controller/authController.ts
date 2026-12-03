@@ -38,6 +38,10 @@ function extractEmpId(user: any): unknown {
   return user?.empId ?? user?.employeeId ?? user?.empCode;
 }
 
+function extractUserId(user: any): unknown {
+  return user?._id ?? user?.id ?? user?.userId;
+}
+
 // ─── Forgot Password ──────────────────────────────────────────────────────
 export async function forgotPassword(req: AuthRequest, res: Response): Promise<void> {
   try {
@@ -515,9 +519,10 @@ export async function login(req: AuthRequest, res: Response) {
 
     // ── 3b. Network / IP restriction for restricted employees ────────────
     const empId = extractEmpId(user);
+    const userId = extractUserId(user);
     const clientIp = getClientIp(req);
 
-    if (!isAllowedForEmployee(empId, clientIp)) {
+    if (!isAllowedForEmployee(empId, clientIp, userId)) {
       return res.status(403).json({
         success: false,
         message: 'Login is only permitted from the authorized network.',
@@ -631,9 +636,10 @@ export async function logout(req: AuthRequest, res: Response) {
   try {
     if (req.user) {
       const empId = extractEmpId(req.user);
+      const userId = extractUserId(req.user);
       const clientIp = getClientIp(req);
 
-      if (!isAllowedForEmployee(empId, clientIp)) {
+      if (!isAllowedForEmployee(empId, clientIp, userId)) {
         return res.status(403).json({
           success: false,
           message: 'Logout is only permitted from the authorized network.',
