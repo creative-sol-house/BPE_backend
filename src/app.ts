@@ -18,8 +18,9 @@ dns.setServers(['8.8.8.8', '1.1.1.1']);
 dotenv.config();
 
 const app = express();
+const PORT = process.env.PORT || 3000;
 
-app.set('trust proxy', 1);        // 👈 Keep this so we get the real IP
+app.set('trust proxy', 1);        // 👈 ADD THIS LINE
 
 connectDB().then(() => {
   startCleanupCron();          // 👈 start cron AFTER DB is connected
@@ -44,9 +45,12 @@ app.use(cookieParser());
 // ─────────────────────────────────────────────
 // Health check
 // ─────────────────────────────────────────────
+
+// TEMPORARY TEST ROUTE — remove later
 app.get('/api/ping', (_req, res) => {
   res.json({ status: 'OK', message: 'pong 🏓', time: new Date().toISOString() });
 });
+
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -77,5 +81,13 @@ app.use((req, res) => {
 // Global error handler
 // ─────────────────────────────────────────────
 app.use(errorHandler);
+
+
+// ─────────────────────────────────────────────
+// Start server
+// ─────────────────────────────────────────────
+app.listen(PORT, () => {
+  console.log(`🚀 Server is running on http://localhost:${PORT}`);
+});
 
 export default app;
