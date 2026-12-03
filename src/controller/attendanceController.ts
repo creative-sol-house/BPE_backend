@@ -39,10 +39,6 @@ function safeSort(raw: unknown): string {
   return ALLOWED_SORTS.has(s) ? s : '-date';
 }
 
-/* ══════════════════════════════════════════════════════════════
-   HELPER — resolve Employee from auth user
-   Accepts ObjectId | string (mongoose-compatible)
-   ══════════════════════════════════════════════════════════════ */
 async function resolveMyEmployee(userId: any) {
   return Employee.findOne({ user: userId, isDeleted: false });
 }
@@ -56,15 +52,8 @@ export async function listAttendance(
 ): Promise<void> {
   try {
     const {
-      from,
-      to,
-      employeeId,
-      department,
-      status,
-      search,
-      page = '1',
-      limit = '50',
-      sort = '-date',
+      from, to, employeeId, department, status, search,
+      page = '1', limit = '50', sort = '-date',
     } = req.query;
 
     const filter: any = { isDeleted: false };
@@ -78,19 +67,14 @@ export async function listAttendance(
 
     if (employeeId) {
       const val = String(employeeId).trim();
-      if (/^[a-f\d]{24}$/i.test(val)) {
-        filter.employee = val;
-      } else {
-        filter.employeeId = val;
-      }
+      if (/^[a-f\d]{24}$/i.test(val)) filter.employee = val;
+      else filter.employeeId = val;
     }
 
     if (department) filter.department = String(department);
 
     if (status) {
-      const list = String(status)
-        .split(',')
-        .map((s) => s.trim())
+      const list = String(status).split(',').map((s) => s.trim())
         .filter((s): s is AttendanceStatus =>
           (ATTENDANCE_STATUSES as string[]).includes(s)
         );
@@ -123,9 +107,7 @@ export async function listAttendance(
       success: true,
       data: rows,
       pagination: {
-        page: pageNum,
-        limit: limitNum,
-        total,
+        page: pageNum, limit: limitNum, total,
         pages: Math.ceil(total / limitNum),
       },
     });
@@ -168,26 +150,20 @@ export async function upsertAttendance(
 ): Promise<void> {
   try {
     const {
-      employee: employeeId,
-      date,
-      status,
-      arrivalAt,
-      departureAt,
-      notes,
+      employee: employeeId, date, status,
+      arrivalAt, departureAt, notes,
     } = req.body;
 
     if (!employeeId || !date) {
       res.status(400).json({
-        success: false,
-        message: 'employee and date are required',
+        success: false, message: 'employee and date are required',
       });
       return;
     }
 
     if (!isValidISODate(date)) {
       res.status(400).json({
-        success: false,
-        message: 'date must be a valid YYYY-MM-DD',
+        success: false, message: 'date must be a valid YYYY-MM-DD',
       });
       return;
     }
@@ -200,10 +176,7 @@ export async function upsertAttendance(
       return;
     }
 
-    const emp = await Employee.findOne({
-      _id: employeeId,
-      isDeleted: false,
-    });
+    const emp = await Employee.findOne({ _id: employeeId, isDeleted: false });
     if (!emp) {
       res.status(404).json({ success: false, message: 'Employee not found' });
       return;
@@ -211,8 +184,7 @@ export async function upsertAttendance(
 
     if (emp.user && String(emp.user) === String(req.user!._id)) {
       res.status(403).json({
-        success: false,
-        message: 'You cannot mark your own attendance',
+        success: false, message: 'You cannot mark your own attendance',
       });
       return;
     }
@@ -257,11 +229,7 @@ export async function upsertAttendance(
       .populate('employee', 'name employeeId department designation')
       .populate('markedBy', 'name username');
 
-    res.json({
-      success: true,
-      message: 'Attendance saved',
-      data: rec,
-    });
+    res.json({ success: true, message: 'Attendance saved', data: rec });
   } catch (err: any) {
     console.error('upsertAttendance error:', err);
     if (err?.code === 11000) {
@@ -301,8 +269,7 @@ export async function updateAttendanceById(
 
     if (rec.user && String(rec.user) === String(req.user!._id)) {
       res.status(403).json({
-        success: false,
-        message: 'You cannot edit your own attendance',
+        success: false, message: 'You cannot edit your own attendance',
       });
       return;
     }
@@ -339,11 +306,7 @@ export async function updateAttendanceById(
     await rec.populate('employee', 'name employeeId department designation');
     await rec.populate('markedBy', 'name username');
 
-    res.json({
-      success: true,
-      message: 'Attendance updated',
-      data: rec,
-    });
+    res.json({ success: true, message: 'Attendance updated', data: rec });
   } catch (err: any) {
     console.error('updateAttendanceById error:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -366,8 +329,7 @@ export async function bulkMarkDay(
     }
     if (!isValidISODate(date)) {
       res.status(400).json({
-        success: false,
-        message: 'date must be a valid YYYY-MM-DD',
+        success: false, message: 'date must be a valid YYYY-MM-DD',
       });
       return;
     }
@@ -462,8 +424,7 @@ export async function bulkMarkDay(
       };
 
       const existing = await Attendance.findOne({
-        employee: emp._id,
-        date: normalizedDate,
+        employee: emp._id, date: normalizedDate,
       });
 
       if (existing) {
@@ -480,8 +441,7 @@ export async function bulkMarkDay(
     if (autoDayStatus) {
       const allEmployees = await Employee.find({ isDeleted: false });
       const alreadyHave = await Attendance.find({
-        date: normalizedDate,
-        isDeleted: false,
+        date: normalizedDate, isDeleted: false,
       }).select('employee');
       const alreadySet = new Set(alreadyHave.map((a) => String(a.employee)));
 
@@ -517,13 +477,8 @@ export async function bulkMarkDay(
       success: true,
       message: `Marked ${created + updated + autoCreated} records`,
       data: {
-        created,
-        updated,
-        autoCreated,
-        skipped,
-        errors,
-        isWeekend: weekend,
-        isHoliday,
+        created, updated, autoCreated, skipped, errors,
+        isWeekend: weekend, isHoliday,
         holidayNames: holidays.map((h) => h.name),
       },
     });
@@ -553,8 +508,7 @@ export async function reconcileDay(
     const isHoliday = holidays.length > 0;
 
     const records = await Attendance.find({
-      date: normalizedDate,
-      isDeleted: false,
+      date: normalizedDate, isDeleted: false,
     });
 
     let changed = 0;
@@ -562,13 +516,9 @@ export async function reconcileDay(
       if (rec.status === 'leave' || rec.source === 'manual') continue;
 
       let next: AttendanceStatus;
-      if (isHoliday) {
-        next = 'holiday';
-      } else if (weekend) {
-        next = 'weekend';
-      } else {
-        next = deriveStatus(normalizedDate, rec.arrivalAt, rec.departureAt);
-      }
+      if (isHoliday) next = 'holiday';
+      else if (weekend) next = 'weekend';
+      else next = deriveStatus(normalizedDate, rec.arrivalAt, rec.departureAt);
 
       if (rec.status !== next) {
         rec.status = next;
@@ -641,15 +591,8 @@ export async function getAttendanceStats(
     ]);
 
     const byStatus: Record<AttendanceStatus | 'unknown', number> = {
-      present: 0,
-      absent: 0,
-      late: 0,
-      half_day: 0,
-      leave: 0,
-      holiday: 0,
-      weekend: 0,
-      wfh: 0,
-      unknown: 0,
+      present: 0, absent: 0, late: 0, half_day: 0,
+      leave: 0, holiday: 0, weekend: 0, wfh: 0, unknown: 0,
     };
     let marked = 0;
     let attended = 0;
@@ -680,8 +623,7 @@ export async function getAttendanceStats(
         byStatus,
         isWeekend: isWeekend(normalizedDate),
         holidays: (await Holiday.forDate(normalizedDate)).map((h) => ({
-          _id: h._id,
-          name: h.name,
+          _id: h._id, name: h.name,
         })),
       },
     });
@@ -692,7 +634,7 @@ export async function getAttendanceStats(
 }
 
 /* ══════════════════════════════════════════════════════════════
-   MY ATTENDANCE  (self-service list — scoped to logged-in user)
+   MY ATTENDANCE
    ══════════════════════════════════════════════════════════════ */
 export async function getMyAttendance(
   req: AuthRequest,
@@ -739,9 +681,7 @@ export async function getMyAttendance(
       success: true,
       data: rows,
       pagination: {
-        page: pageNum,
-        limit: limitNum,
-        total,
+        page: pageNum, limit: limitNum, total,
         pages: Math.ceil(total / limitNum),
       },
     });
@@ -752,7 +692,7 @@ export async function getMyAttendance(
 }
 
 /* ══════════════════════════════════════════════════════════════
-   MY TODAY  (self-service — today's record only)
+   MY TODAY
    ══════════════════════════════════════════════════════════════ */
 export async function getMyToday(
   req: AuthRequest,
@@ -775,18 +715,13 @@ export async function getMyToday(
 
     const today = normalizeDate(new Date());
     const rec = await Attendance.findOne({
-      employee: emp._id,
-      date: today,
-      isDeleted: false,
+      employee: emp._id, date: today, isDeleted: false,
     });
 
     res.json({
       success: true,
       data: rec,
-      meta: {
-        date: today,
-        isWeekend: isWeekend(today),
-      },
+      meta: { date: today, isWeekend: isWeekend(today) },
     });
   } catch (err: any) {
     console.error('getMyToday error:', err);
@@ -795,8 +730,7 @@ export async function getMyToday(
 }
 
 /* ══════════════════════════════════════════════════════════════
-   MY MONTHLY  (self-service calendar view — scoped to logged-in user)
-   GET /attendance/me/monthly?year=2025&month=0
+   MY MONTHLY  (self-service calendar)
    ══════════════════════════════════════════════════════════════ */
 export async function getMyMonthly(
   req: AuthRequest,
@@ -830,10 +764,8 @@ export async function getMyMonthly(
     const monthNum = parseInt(String(month), 10);
 
     if (
-      Number.isNaN(yearNum) ||
-      Number.isNaN(monthNum) ||
-      monthNum < 0 ||
-      monthNum > 11
+      Number.isNaN(yearNum) || Number.isNaN(monthNum) ||
+      monthNum < 0 || monthNum > 11
     ) {
       res.status(400).json({
         success: false,
@@ -857,10 +789,7 @@ export async function getMyMonthly(
     const recordMap = new Map<string, any>();
     records.forEach((rec) => {
       const d = new Date(rec.date);
-      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(
-        2,
-        '0'
-      )}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
       recordMap.set(key, rec);
     });
 
@@ -870,10 +799,7 @@ export async function getMyMonthly(
     const holidayMap = new Map<string, string>();
     holidays.forEach((h: any) => {
       const d = new Date(h.date);
-      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(
-        2,
-        '0'
-      )}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
       holidayMap.set(key, h.name);
     });
 
@@ -889,11 +815,9 @@ export async function getMyMonthly(
 
     for (let d = 1; d <= daysInMonth; d++) {
       const dt = new Date(Date.UTC(yearNum, monthNum, d));
-      const key = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}-${String(
-        d
-      ).padStart(2, '0')}`;
+      const key = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
       const dow = dt.getUTCDay();
-      const weekend = dow === 0 
+      const weekend = dow === 0;
       const holidayName = holidayMap.get(key) || null;
       const record = recordMap.get(key) || null;
 
@@ -962,6 +886,24 @@ export async function getMyMonthly(
         to,
         days,
         summary,
+        /** Grace window used to compute `late` — lets UI show "late cutoff 9:10" */
+        lateCutoff: (() => {
+          const c = new Date(Date.UTC(yearNum, monthNum, 1));
+          c.setUTCHours(
+            ATTENDANCE_RULES.LATE_AFTER_HOUR,
+            ATTENDANCE_RULES.LATE_AFTER_MINUTE + ATTENDANCE_RULES.GRACE_MINUTES,
+            0,
+            0
+          );
+          return c.toISOString();
+        })(),
+        rules: {
+          lateAfterHour: ATTENDANCE_RULES.LATE_AFTER_HOUR,
+          lateAfterMinute: ATTENDANCE_RULES.LATE_AFTER_MINUTE,
+          graceMinutes: ATTENDANCE_RULES.GRACE_MINUTES,
+          halfDayHours: ATTENDANCE_RULES.HALF_DAY_HOURS,
+          fullDayHours: ATTENDANCE_RULES.FULL_DAY_HOURS,
+        },
       },
     });
   } catch (err: any) {
@@ -985,8 +927,7 @@ export async function previewStatus(
     }
     if (!isValidISODate(date)) {
       res.status(400).json({
-        success: false,
-        message: 'date must be a valid YYYY-MM-DD',
+        success: false, message: 'date must be a valid YYYY-MM-DD',
       });
       return;
     }
@@ -1021,6 +962,10 @@ export async function previewStatus(
         isWeekend: weekend,
         isHoliday: holidays.length > 0,
         holidayNames: holidays.map((h) => h.name),
+        graceMinutes: ATTENDANCE_RULES.GRACE_MINUTES,
+        lateCutoffHour: ATTENDANCE_RULES.LATE_AFTER_HOUR,
+        lateCutoffMinute:
+          ATTENDANCE_RULES.LATE_AFTER_MINUTE + ATTENDANCE_RULES.GRACE_MINUTES,
       },
     });
   } catch (err: any) {
@@ -1052,10 +997,8 @@ export async function getEmployeeMonthlyAttendance(
     const monthNum = parseInt(String(month), 10);
 
     if (
-      Number.isNaN(yearNum) ||
-      Number.isNaN(monthNum) ||
-      monthNum < 0 ||
-      monthNum > 11
+      Number.isNaN(yearNum) || Number.isNaN(monthNum) ||
+      monthNum < 0 || monthNum > 11
     ) {
       res.status(400).json({
         success: false,
@@ -1094,10 +1037,7 @@ export async function getEmployeeMonthlyAttendance(
     const recordMap = new Map<string, any>();
     records.forEach((rec) => {
       const d = new Date(rec.date);
-      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(
-        2,
-        '0'
-      )}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
       recordMap.set(key, rec);
     });
 
@@ -1107,10 +1047,7 @@ export async function getEmployeeMonthlyAttendance(
     const holidayMap = new Map<string, string>();
     holidays.forEach((h: any) => {
       const d = new Date(h.date);
-      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(
-        2,
-        '0'
-      )}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      const key = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
       holidayMap.set(key, h.name);
     });
 
@@ -1126,11 +1063,9 @@ export async function getEmployeeMonthlyAttendance(
 
     for (let d = 1; d <= daysInMonth; d++) {
       const dt = new Date(Date.UTC(yearNum, monthNum, d));
-      const key = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}-${String(
-        d
-      ).padStart(2, '0')}`;
+      const key = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
       const dow = dt.getUTCDay();
-      const weekend = dow === 0 
+      const weekend = dow === 0;
       const holidayName = holidayMap.get(key) || null;
       const record = recordMap.get(key) || null;
 
@@ -1200,6 +1135,13 @@ export async function getEmployeeMonthlyAttendance(
         to,
         days,
         summary,
+        rules: {
+          lateAfterHour: ATTENDANCE_RULES.LATE_AFTER_HOUR,
+          lateAfterMinute: ATTENDANCE_RULES.LATE_AFTER_MINUTE,
+          graceMinutes: ATTENDANCE_RULES.GRACE_MINUTES,
+          halfDayHours: ATTENDANCE_RULES.HALF_DAY_HOURS,
+          fullDayHours: ATTENDANCE_RULES.FULL_DAY_HOURS,
+        },
       },
     });
   } catch (err: any) {
@@ -1212,18 +1154,9 @@ export async function getEmployeeMonthlyAttendance(
    AUTO CHECK-IN / CHECK-OUT
    ══════════════════════════════════════════════════════════════ */
 
-// controller/attendanceController.ts
-
 /**
  * POST /attendance/check-in
- * Called after successful login OR on dashboard mount / session restore.
- *
- * IMPORTANT: This must be idempotent — it should NEVER overwrite the
- * arrivalAt that was set at the actual login moment. The login() function
- * in authController is responsible for the authoritative arrival time.
- *
- * - If no record exists today → create it (arrivalAt = now, source='auto')
- * - If a record exists today → return it UNCHANGED (no arrivalAt update)
+ * Idempotent. Never overwrites arrivalAt set at login.
  */
 export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
   try {
@@ -1233,8 +1166,7 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
     }
 
     const emp = await Employee.findOne({
-      user: req.user._id,
-      isDeleted: false,
+      user: req.user._id, isDeleted: false,
     });
 
     if (!emp) {
@@ -1247,14 +1179,11 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
 
     const today = normalizeDate(new Date());
 
-    // ── 1. Does a record already exist for today? ──────────────────────
     const existing = await Attendance.findOne({
-      employee: emp._id,
-      date: today,
+      employee: emp._id, date: today,
     });
 
     if (existing && !existing.isDeleted) {
-      // Never overwrite. The arrivalAt set during login() is the truth.
       res.json({
         success: true,
         action: 'skipped',
@@ -1264,17 +1193,11 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
       return;
     }
 
-    // ── 2. Build a fresh record for today ──────────────────────────────
     const now = new Date();
-
-    // Respect weekends / holidays the same way the rest of the code does
     const weekend = isWeekend(today);
     const holidays = await Holiday.forDate(today);
     const isHoliday = holidays.length > 0;
 
-    // Determine status. If it's a weekend/holiday, mark it and don't
-    // pretend the person "arrived" — but still record arrivalAt so the
-    // dashboard shows their real login time.
     let status: AttendanceStatus;
     if (isHoliday) status = 'holiday';
     else if (weekend) status = 'weekend';
@@ -1304,11 +1227,9 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
         { new: true, upsert: true, setDefaultsOnInsert: true }
       );
     } catch (err: any) {
-      // Race: two requests both saw "no row" and both tried to insert.
       if (err?.code === 11000) {
         rec = await Attendance.findOne({
-          employee: emp._id,
-          date: today,
+          employee: emp._id, date: today,
         });
         res.json({
           success: true,
@@ -1332,12 +1253,10 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
     res.status(500).json({ success: false, message: err.message });
   }
 }
-// controller/attendanceController.ts
 
 /**
  * POST /attendance/check-out
- * Called on logout. Updates departureAt, workedHours, status.
- * NEVER touches arrivalAt.
+ * Never touches arrivalAt. Recomputes status only for normal workdays.
  */
 export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
   try {
@@ -1347,8 +1266,7 @@ export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
     }
 
     const emp = await Employee.findOne({
-      user: req.user._id,
-      isDeleted: false,
+      user: req.user._id, isDeleted: false,
     });
 
     if (!emp) {
@@ -1362,13 +1280,9 @@ export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
     const today = normalizeDate(new Date());
 
     const rec = await Attendance.findOne({
-      employee: emp._id,
-      date: today,
-      isDeleted: false,
+      employee: emp._id, date: today, isDeleted: false,
     });
 
-    // No check-in today → nothing to check out from. Don't fabricate one,
-    // because that would set arrivalAt = null and lose the login time.
     if (!rec) {
       res.json({
         success: true,
@@ -1379,7 +1293,6 @@ export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
       return;
     }
 
-    // Already checked out → no-op (don't move departureAt later)
     if (rec.departureAt) {
       res.json({
         success: true,
@@ -1394,8 +1307,6 @@ export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
     rec.departureAt = now;
     rec.workedHours = computeWorkedHours(rec.arrivalAt, now);
 
-    // Only re-derive status for normal working days; don't clobber
-    // 'leave' / 'holiday' / 'weekend' / 'wfh'.
     if (
       rec.status !== 'leave' &&
       rec.status !== 'holiday' &&
