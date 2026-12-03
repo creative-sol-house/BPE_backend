@@ -280,6 +280,10 @@ export async function listExpenses(
         .filter(Boolean);
       filter.status = list.length === 1 ? list[0] : { $in: list };
     }
+
+    // ── periodType filter (explicit user selection) ────────────────────
+    // NOTE: this is applied *independently* of the year/month date range
+    // below. Do NOT let the date branch overwrite it.
     if (
       periodType &&
       (EXPENSE_PERIOD_TYPES as string[]).includes(asString(periodType))
@@ -287,6 +291,9 @@ export async function listExpenses(
       filter['period.type'] = asString(periodType);
     }
 
+    // ── Date range: year+month now filters expenseDate, NOT period.type ──
+    // This is the fix: previously this forced period.type='monthly', which
+    // silently excluded weekly/one-off expenses (e.g. your weekly water bill).
     if (year && month) {
       const y = Number(year);
       const m = Number(month);
@@ -296,30 +303,45 @@ export async function listExpenses(
       ) {
         return bad(res, 'Invalid year or month');
       }
-      filter['period.type'] = 'monthly';
-      filter['period.year'] = y;
-      filter['period.month'] = m;
+
+      const start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
+      const end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999)); // last day of month
+
+      // Only set if the user didn't already supply an explicit from/to range.
+      if (!from && !to) {
+        filter.expenseDate = { $gte: start, $lte: end };
+      } else {
+        // If both year/month AND from/to are present, intersect them.
+        filter.$and = filter.$and || [];
+        filter.$and.push({ expenseDate: { $gte: start, $lte: end } });
+      }
     }
 
     if (weekOf) {
       const d = new Date(asString(weekOf));
       if (Number.isNaN(d.getTime())) return bad(res, 'Invalid weekOf date');
+      // Week overlap: the expense's week covers the requested date.
       filter['period.type'] = 'weekly';
       filter['period.weekStart'] = { $lte: d };
       filter['period.weekEnd'] = { $gte: d };
     }
 
     if (from || to) {
-      filter.expenseDate = {};
+      const range: any = {};
       if (from) {
         const f = new Date(asString(from));
+        if (Number.isNaN(f.getTime())) return bad(res, 'Invalid from date');
         f.setUTCHours(0, 0, 0, 0);
-        filter.expenseDate.$gte = f;
+        range.$gte = f;
       }
       if (to) {
         const t = new Date(asString(to));
+        if (Number.isNaN(t.getTime())) return bad(res, 'Invalid to date');
         t.setUTCHours(23, 59, 59, 999);
-        filter.expenseDate.$lte = t;
+        range.$lte = t;
+      }
+      if (Object.keys(range).length) {
+        filter.expenseDate = { ...(filter.expenseDate || {}), ...range };
       }
     }
 
@@ -549,6 +571,8 @@ export async function createExpense(
       description: description ? String(description).trim() : undefined,
       notes: notes ? String(notes).trim() : undefined,
       paymentMethod: paymentMethod || undefined,
+      // Set paidBy immediately if created already-paid (pre('save') only sets paidAt)
+      paidBy: status === 'paid' ? req.user!._id : undefined,
       createdBy: req.user!._id,
     });
 
@@ -766,11 +790,14 @@ export async function monthlyLedger(
       return bad(res, 'Valid year and month are required');
     }
 
+    const start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0));
+    const end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
+
+    // Month view = any expense whose expenseDate falls in the month,
+    // regardless of period type (weekly / one_off / monthly).
     const match: any = {
       isDeleted: false,
-      'period.type': 'monthly',
-      'period.year': y,
-      'period.month': m,
+      expenseDate: { $gte: start, $lte: end },
     };
     if (providerId) {
       const pid = asString(providerId);
