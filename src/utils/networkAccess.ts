@@ -4,7 +4,7 @@ import { Request } from 'express';
 const RESTRICTED_EMP_IPS: Record<string, string[]> = {
   'EMP-00003': ['119.73.101.47'], // Aqdas Eman
   'EMP-00004': ['119.73.101.47'], // Aiza Amir
-  'EMP-00005': ['119.73.101.47'], // Hajra Shahbaz
+  'EMP-00005': ['119.73.101.71'], // Hajra Shahbaz
   'EMP-00006': ['119.73.101.47'], // Syed Zurain Haider Shah
 };
 
