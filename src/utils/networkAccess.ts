@@ -9,7 +9,7 @@ const RESTRICTED_EMP_IPS: Record<string, string[]> = {
 };
 
 const RESTRICTED_USER_IPS: Record<string, string[]> = {
-  '6af4666c6b9d5e87922f2d8f': ['119.73.101.47'],
+  '6af4666c6b9d5e87922f2d8f': ['119.73.101.71'],
 };
 
 export function normalizeIp(rawIp?: string | null): string {
