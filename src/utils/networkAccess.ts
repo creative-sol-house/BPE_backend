@@ -66,11 +66,22 @@ function isIpInAllowlist(allowedIps: string[] | undefined, clientIp: string): bo
     .includes(normalizedClientIp);
 }
 
+/**
+ * Office-network login restriction. OFF for now (7 Dec 2026) so everyone
+ * can log in from anywhere. Turn it back on by setting
+ * NETWORK_RESTRICTION_ENABLED=true in the backend environment.
+ */
+export function isNetworkRestrictionEnabled(): boolean {
+  return String(process.env.NETWORK_RESTRICTION_ENABLED ?? '').trim().toLowerCase() === 'true';
+}
+
 export function isAllowedForEmployee(
   empId: unknown,
   clientIp: string,
   userId?: unknown
 ): boolean {
+  if (!isNetworkRestrictionEnabled()) return true;
+
   const normalizedUserId = userId ? String(userId).trim().toLowerCase() : '';
   const hasUserRestriction =
     Boolean(normalizedUserId) &&
