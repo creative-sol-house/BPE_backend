@@ -154,7 +154,14 @@ async function buildRegister(
         // Inactive staff only appear on days they actually have data.
         if (inactive && !opts.includeInactive && !s && !r) continue;
 
-        const arrival: Date | null = s?.startAt ? new Date(s.startAt) : r?.arrivalAt ? new Date(r.arrivalAt) : null;
+        // In time = when they logged in (the Attendance row). The tracker's
+        // day start can be later (it begins when the app is first opened), so
+        // it is only used when there is no login record, and never moves the
+        // In time later.
+        const loginAt = r?.arrivalAt ? new Date(r.arrivalAt) : null;
+        const startAt = s?.startAt ? new Date(s.startAt) : null;
+        const arrival: Date | null =
+          loginAt && startAt ? (loginAt < startAt ? loginAt : startAt) : loginAt ?? startAt;
         const departure: Date | null = s?.endAt ? new Date(s.endAt) : r?.departureAt ? new Date(r.departureAt) : null;
         const active = !!s && s.isActive && !s.endAt;
 
