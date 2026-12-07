@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "regions": ["bom1"],
   "builds": [
     { "src": "src/app.ts", "use": "@vercel/node" }
   ],

@@ -58,6 +58,9 @@ export interface IHoliday extends Document {
 export interface IHolidayModel extends Model<IHoliday> {
   matchesDate(holiday: IHoliday, date: Date): boolean;
   forDate(date: Date): Promise<IHoliday[]>;
+  /** Active holiday rules, cached in memory for a minute. */
+  activeRules(): Promise<IHoliday[]>;
+  clearRuleCache(): void;
 }
 
 const holidaySchema = new Schema<IHoliday, IHolidayModel>(
@@ -153,11 +156,9 @@ holidaySchema.statics.matchesDate = function (
         (target.getTime() - anchor.getTime()) / 86_400_000
       );
 
-      // Only forward from anchor.
-      if (diffDays < 0) return false;
-
-      // Every 14 days (2 weeks) from anchor → OFF.
-      return diffDays % 14 === 0;
+      // Rolling two-week cycle in both directions from the anchor, so it
+      // never depends on calendar months: off, on, off, on…
+      return ((diffDays % 14) + 14) % 14 === 0;
     }
 
     default:
@@ -165,10 +166,31 @@ holidaySchema.statics.matchesDate = function (
   }
 };
 
+// Holiday rules change rarely but are read on every login, dashboard load and
+// attendance screen, so keep the active list in memory for a short while.
+const RULE_CACHE_MS = 60_000;
+let ruleCache: { at: number; rows: IHoliday[] } | null = null;
+
+holidaySchema.statics.activeRules = async function (): Promise<IHoliday[]> {
+  if (ruleCache && Date.now() - ruleCache.at < RULE_CACHE_MS) return ruleCache.rows;
+  const rows = await this.find({ isDeleted: false, isActive: true });
+  ruleCache = { at: Date.now(), rows };
+  return rows;
+};
+
+holidaySchema.statics.clearRuleCache = function (): void {
+  ruleCache = null;
+};
+
+holidaySchema.post('save', () => { ruleCache = null; });
+holidaySchema.post('findOneAndUpdate', () => { ruleCache = null; });
+holidaySchema.post('updateOne', () => { ruleCache = null; });
+holidaySchema.post('deleteOne', () => { ruleCache = null; });
+
 holidaySchema.statics.forDate = async function (
   date: Date
 ): Promise<IHoliday[]> {
-  const all = await this.find({ isDeleted: false, isActive: true });
+  const all = await (this as IHolidayModel).activeRules();
   return all.filter((h) => (this as IHolidayModel).matchesDate(h, date));
 };
 

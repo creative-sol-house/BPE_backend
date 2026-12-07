@@ -4,11 +4,10 @@ import mongoose from 'mongoose';
 import Employee from '../model/employee';
 import EmployeeRequest from '../model/EmployeeRequest';
 import { AuthRequest } from '../middleware/auth';
+import { runHandlerForApproval } from '../services/requestHandlers';
 import {
   computeWorkingDays,
-  getLeaveBalance,
-  groupWorkingDatesByMonth,
-  toMidnightUTC,
+  getLeaveBalance,
 } from '../services/requestHelpers';
 
 function bad(res: Response, msg: string, code = 400): void {
@@ -63,33 +62,7 @@ export async function assignLeaveDirectly(req: AuthRequest, res: Response): Prom
       bad(res, 'Half-day requires a single working day');
       return;
     }
-    const effectiveDates = isHalf ? [wd.workingDates[0]] : wd.workingDates;
     const effectiveDays = isHalf ? 0.5 : wd.workingDays;
-
-    // ── 1. Bump `used` on matching leaveAllocations rows ─────────────────
-    const groups = groupWorkingDatesByMonth(effectiveDates);
-    const typeKey = String(leaveType).trim().toLowerCase();
-    let touched = 0;
-
-    for (const g of groups) {
-      const idx = employee.leaveAllocations.findIndex(
-        (a) =>
-          a.type.trim().toLowerCase() === typeKey &&
-          a.year === g.year &&
-          a.month === g.month
-      );
-      if (idx !== -1) {
-        const daysToAdd = isHalf ? 0.5 : g.days;
-        const slot = employee.leaveAllocations[idx];
-        slot.used = +(slot.used + daysToAdd).toFixed(2);
-        touched++;
-      }
-    }
-
-    if (touched > 0) {
-      employee.markModified('leaveAllocations');
-      await employee.save();
-    }
 
     // ── 2. Create approved EmployeeRequest (audit trail) ─────────────────
     const audit = new EmployeeRequest({
@@ -114,65 +87,19 @@ export async function assignLeaveDirectly(req: AuthRequest, res: Response): Prom
     });
     await audit.save();
 
-    // ── 3. Attendance rows ────────────────────────────────────────────────
+    // ── Balance, paid/unpaid split and attendance rows: same path as an
+    //    approved leave request, so both show up the same way.
+    let touched = 0;
     try {
-      const Attendance: any = mongoose.model('Attendance');
-
-      let created = 0;
-      let updated = 0;
-
-      for (const d of effectiveDates) {
-        const date = toMidnightUTC(d);
-
-        const existing = await Attendance.findOne({
-          employee: employee._id,
-          date,
-          isDeleted: false,
-        });
-
-        // Don't clobber holiday/weekend rows
-        if (existing && (existing.status === 'holiday' || existing.status === 'weekend')) {
-          continue;
-        }
-
-        const patch = {
-          status: 'leave',
-          arrivalAt: null,
-          departureAt: null,
-          workedHours: 0,
-          source: 'auto' as const,
-          notes: `Direct HR leave: ${leaveType}`,
-        };
-
-        if (existing) {
-          Object.assign(existing, patch);
-          await existing.save();
-          updated++;
-        } else {
-          await Attendance.create({
-            employee: employee._id,
-            user: employee.user ?? null,
-            employeeId: employee.employeeId,
-            employeeName: employee.name,
-            department: employee.department ?? '',
-            date,
-            isDeleted: false,
-            ...patch,
-          });
-          created++;
-        }
+      const effects = await runHandlerForApproval(audit);
+      if (effects) {
+        audit.appliedEffects = { ...effects, notes: ['Direct HR assignment', effects.notes].filter(Boolean).join('; ') };
+        touched = effects.leaveAllocationRowsTouched ?? 0;
+        audit.markModified('data');
+        await audit.save();
       }
-
-      audit.appliedEffects = {
-        attendanceRowsCreated: created,
-        attendanceRowsUpdated: updated,
-        leaveAllocationRowsTouched: touched,
-        appliedAt: new Date(),
-        notes: 'Direct HR assignment',
-      };
-      await audit.save();
     } catch (e) {
-      console.error('assignLeaveDirectly: attendance update failed', e);
+      console.error('assignLeaveDirectly: applying leave failed', e);
     }
 
     res.status(201).json({

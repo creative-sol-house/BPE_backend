@@ -9,6 +9,7 @@ import {
   Account,
   JournalEntry,
   round2,
+  GL_STATUSES,
   type AccountSubType,
 } from '../model/accounting';
 import { AuthRequest } from '../middleware/auth';
@@ -121,7 +122,7 @@ async function aggregateAccountSums(
   const result = await JournalEntry.aggregate([
     {
       $match: {
-        status: 'posted',
+        status: { $in: GL_STATUSES },
         isDeleted: false,
         entryDate: { $gte: range.from, $lte: range.to },
       },
@@ -222,7 +223,9 @@ export async function profitAndLoss(
     for (const [accId, s] of sums.entries()) {
       const acc = accMap.get(accId);
       if (!acc) continue;
-      if (acc.isGroup) continue; // skip group accounts
+      // Header/group accounts normally have no postings (and drop out on the
+      // zero check below). If someone did post to one, its amount is real and
+      // must still count, or the report silently loses money.
 
       if (acc.type === 'revenue') {
         const amt = round2(s.credit - s.debit);
@@ -405,7 +408,7 @@ export async function balanceSheet(
     const result = await JournalEntry.aggregate([
       {
         $match: {
-          status: 'posted',
+          status: { $in: GL_STATUSES },
           isDeleted: false,
           entryDate: { $lte: asOf },
         },
@@ -458,11 +461,9 @@ export async function balanceSheet(
       const acc = accMap.get(String(r._id));
       if (!acc) continue;
 
-      // Skip group accounts (they don't hold their own balance)
-      if (acc.isGroup) continue;
-
-      // ── Skip parent accounts (accounts with children) ──
-      if (parentIds.has(String(acc._id))) continue;
+      // Header/parent accounts with no postings drop out on the zero checks
+      // below. Ones that do carry postings must stay, otherwise the balance
+      // sheet stops balancing.
 
       const debit = round2(r.debit || 0);
       const credit = round2(r.credit || 0);
@@ -693,7 +694,7 @@ export async function cashFlow(
     const openingAgg = await JournalEntry.aggregate([
       {
         $match: {
-          status: 'posted',
+          status: { $in: GL_STATUSES },
           isDeleted: false,
           entryDate: { $lt: range.from },
         },
@@ -718,7 +719,7 @@ export async function cashFlow(
 
     // Get all posted JEs in the range that touch cash/bank
     const entries = await JournalEntry.find({
-      status: 'posted',
+      status: { $in: GL_STATUSES },
       isDeleted: false,
       entryDate: { $gte: range.from, $lte: range.to },
       'lines.accountId': { $in: cashAccountIds },

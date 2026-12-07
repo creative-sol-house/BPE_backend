@@ -268,6 +268,51 @@ function validateAttachments(input: any): {
 }
 
 // ═════════════════════════════════════════════════════════════════════════
+// WHO IS ACTING
+// Task and project people fields (assignedTo, assignedBy, createdBy,
+// performedBy, loggedBy, projectManager, teamMembers…) all point at
+// Employee documents, NOT User documents. Writing req.user._id there made
+// names show as blank and broke the "am I the PM / team member" checks.
+// ═════════════════════════════════════════════════════════════════════════
+async function actorIds(req: AuthRequest): Promise<{
+  userId: string | null;
+  employeeId: mongoose.Types.ObjectId | null;
+}> {
+  const cache = (req as any)._taskActor;
+  if (cache) return cache;
+  const userId = req.user?._id ? String(req.user._id) : null;
+  let employeeId: mongoose.Types.ObjectId | null = null;
+  if (userId) {
+    try {
+      const emp = await Employee.findOne({ user: userId, isDeleted: false })
+        .select('_id')
+        .lean();
+      if (emp?._id) employeeId = emp._id as mongoose.Types.ObjectId;
+    } catch (err) {
+      console.error('actorIds employee lookup failed:', err);
+    }
+  }
+  const out = { userId, employeeId };
+  (req as any)._taskActor = out;
+  return out;
+}
+
+/** Employee id to stamp on activities / time entries (null for admins without one). */
+async function actorEmployee(req: AuthRequest): Promise<mongoose.Types.ObjectId | null> {
+  return (await actorIds(req)).employeeId;
+}
+
+/** Treat search text literally ("C++", "(urgent)" used to crash the query). */
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function refId(v: any): string | null {
+  if (!v) return null;
+  return String(v._id ?? v);
+}
+
+// ═════════════════════════════════════════════════════════════════════════
 // OWNERSHIP CHECK HELPER (per-task)
 // ═════════════════════════════════════════════════════════════════════════
 type TaskPermissionAction = 'view' | 'add' | 'edit' | 'delete';
@@ -280,42 +325,29 @@ async function userCanAccessTask(
   if (!req.user) return false;
   if (req.user.isMainAdmin) return true;
 
-  const userId = String(req.user._id);
+  const { userId, employeeId: empOid } = await actorIds(req);
+  const employeeId = empOid ? String(empOid) : null;
+  const isMe = (id: string | null) =>
+    !!id && (id === userId || (!!employeeId && id === employeeId));
 
-  // Translate User._id -> Employee._id
-  let employeeId: string | null = null;
-  try {
-    const emp = await Employee.findOne({ user: userId }).select('_id').lean();
-    if (emp) employeeId = String(emp._id);
-  } catch (err) {
-    console.error('Error resolving employee in userCanAccessTask:', err);
-  }
+  const isAssignee = isMe(refId(task.assignedTo));
+  const isAssigner = isMe(refId(task.assignedBy));
+  const isCreator = isMe(refId(task.createdBy));
 
-  const assignedToId = task.assignedTo ? String(task.assignedTo._id ?? task.assignedTo) : null;
-  const assignedById = task.assignedBy ? String(task.assignedBy._id ?? task.assignedBy) : null;
-  const createdById = task.createdBy ? String(task.createdBy._id ?? task.createdBy) : null;
-
-  // Check direct relationships (Assignee, Assigner, Creator)
-  const isAssignee =
-    assignedToId === userId || (!!employeeId && assignedToId === employeeId);
-  const isAssigner =
-    assignedById === userId || (!!employeeId && assignedById === employeeId);
-  const isCreator =
-    createdById === userId || (!!employeeId && createdById === employeeId);
-
-  // Check if user is the Project Manager or a Team Member of the populated project
+  // Project manager / team member. Load the project when it isn't populated
+  // (update/status/time routes load the task without populate).
   let isPM = false;
   let isTeamMember = false;
-  if (task.projectId && typeof task.projectId === 'object') {
-    const pmId = task.projectId.projectManager 
-      ? String(task.projectId.projectManager._id ?? task.projectId.projectManager) 
-      : null;
-    if (pmId === userId) isPM = true;
-
-    if (Array.isArray(task.projectId.teamMembers)) {
-      isTeamMember = task.projectId.teamMembers.some(
-        (m: any) => String(m._id ?? m) === userId
-      );
+  if (task.projectId) {
+    let proj: any = task.projectId;
+    if (!proj || typeof proj !== 'object' || !('projectManager' in proj || 'teamMembers' in proj)) {
+      proj = await Project.findById(refId(task.projectId))
+        .select('projectManager teamMembers')
+        .lean();
+    }
+    if (proj) {
+      isPM = isMe(refId(proj.projectManager));
+      isTeamMember = (proj.teamMembers ?? []).some((m: any) => isMe(refId(m)));
     }
   }
 
@@ -324,6 +356,13 @@ async function userCanAccessTask(
     if (isAssignee || isPM) return true;
     if (opts.permission && (await req.user.can('tasks', opts.permission))) return true;
     return false;
+  }
+
+  // Deleting is for whoever owns the task (assigner / creator / PM) or
+  // someone with the Tasks module — not every assignee or team member.
+  if (opts.permission === 'delete') {
+    if (isAssigner || isCreator || isPM) return true;
+    return await req.user.can('tasks', 'delete');
   }
 
   // If they are directly related, a PM, or a team member -> allow
@@ -356,14 +395,13 @@ async function userCanAccessProjectTasks(
   if (!req.user) return false;
   if (req.user.isMainAdmin) return true;
 
-  const userId = String(req.user._id);
+  const { userId, employeeId: empOid } = await actorIds(req);
+  const employeeId = empOid ? String(empOid) : null;
+  const isMe = (id: string | null) =>
+    !!id && (id === userId || (!!employeeId && id === employeeId));
 
-  const isPM = project.projectManager
-    ? String(project.projectManager?._id ?? project.projectManager) === userId
-    : false;
-  const isTeamMember = (project.teamMembers ?? []).some(
-    (m: any) => String(m?._id ?? m) === userId
-  );
+  const isPM = isMe(refId(project.projectManager));
+  const isTeamMember = (project.teamMembers ?? []).some((m: any) => isMe(refId(m)));
 
   if (action === 'view') {
     if (isPM || isTeamMember) return true;
@@ -458,7 +496,7 @@ export async function createTask(req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    const assignerId = req.user?._id;
+    const assignerId = (await actorEmployee(req)) ?? req.user?._id;
     if (!assignerId) {
       res.status(401).json({ success: false, message: 'Not authenticated' });
       return;
@@ -655,7 +693,7 @@ export async function createTask(req: AuthRequest, res: Response): Promise<void>
       comments: commentsRes.parsed ?? [],
       attachments: attachmentsRes.parsed ?? [],
 
-      createdBy: creatorId ?? req.user?._id ?? null,
+      createdBy: creatorId ?? (await actorEmployee(req)),
     });
 
     await task.save();
@@ -820,9 +858,9 @@ export async function listTasks(req: AuthRequest, res: Response): Promise<void> 
 
     if (search) {
       filter.$or = [
-        { title: { $regex: search, $options: 'i' } },
-        { taskId: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } },
+        { title: { $regex: escapeRegex(String(search)), $options: 'i' } },
+        { taskId: { $regex: escapeRegex(String(search)), $options: 'i' } },
+        { description: { $regex: escapeRegex(String(search)), $options: 'i' } },
       ];
     }
 
@@ -945,8 +983,8 @@ export async function listMyTasks(req: AuthRequest, res: Response): Promise<void
 
     if (search) {
       filter.$or = [
-        { title: { $regex: search, $options: 'i' } },
-        { taskId: { $regex: search, $options: 'i' } },
+        { title: { $regex: escapeRegex(String(search)), $options: 'i' } },
+        { taskId: { $regex: escapeRegex(String(search)), $options: 'i' } },
       ];
     }
 
@@ -1254,7 +1292,7 @@ export async function updateTask(req: AuthRequest, res: Response): Promise<void>
       resolvedTags = r.parsed;
     }
 
-    const performer = req.user?._id ?? null;
+    const performer = await actorEmployee(req);
 
     if (title !== undefined) task.title = String(title).trim();
     if (description !== undefined) {
@@ -1469,7 +1507,7 @@ export async function assignTask(req: AuthRequest, res: Response): Promise<void>
         ? `Assigned to a new employee`
         : `Unassigned`,
       meta: { from: previous, to: next },
-      performedBy: req.user?._id ?? null,
+      performedBy: await actorEmployee(req),
       performedAt: new Date(),
     } as any);
     task.markModified('activities');
@@ -1522,7 +1560,7 @@ export async function changeTaskStatus(req: AuthRequest, res: Response): Promise
       return;
     }
 
-    await task.setStatus(status as TaskStatus, req.user?._id ?? null, notes);
+    await task.setStatus(status as TaskStatus, await actorEmployee(req), notes);
 
     res.json({
       success: true,
@@ -1574,7 +1612,7 @@ export async function logTaskTime(req: AuthRequest, res: Response): Promise<void
 
     await task.logTime(h, {
       note: note ? String(note).trim().slice(0, 1000) : undefined,
-      loggedBy: req.user?._id ?? null,
+      loggedBy: await actorEmployee(req),
       workDate: workDate ? new Date(workDate) : undefined,
     });
 
@@ -1638,7 +1676,7 @@ export async function changeTaskEstimate(req: AuthRequest, res: Response): Promi
 
     await task.changeEstimate(h, {
       reason: reason ? String(reason).trim().slice(0, 500) : undefined,
-      changedBy: req.user?._id ?? null,
+      changedBy: await actorEmployee(req),
     });
 
     res.json({
@@ -1687,7 +1725,7 @@ export async function addTaskActivity(req: AuthRequest, res: Response): Promise<
     const activity = r.parsed[0];
 
     await task.logActivity(activity.type, activity.description, {
-      performedBy: activity.performedBy ?? req.user?._id ?? null,
+      performedBy: activity.performedBy ?? (await actorEmployee(req)),
       meta: activity.meta,
     });
 
@@ -1771,7 +1809,7 @@ export async function addTaskComment(req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    const authorId = req.user?._id;
+    const authorId = (await actorEmployee(req)) ?? req.user?._id;
     if (!authorId) {
       res.status(401).json({ success: false, message: 'Not authenticated' });
       return;
@@ -1815,7 +1853,10 @@ export async function removeTaskComment(req: AuthRequest, res: Response): Promis
 
     const isMainAdmin = req.user!.isMainAdmin;
     const canEdit = await req.user!.can('tasks', 'edit');
-    const isAuthor = String(comment.author) === String(req.user!._id);
+    const me = await actorIds(req);
+    const isAuthor =
+      String(comment.author) === me.userId ||
+      (!!me.employeeId && String(comment.author) === String(me.employeeId));
 
     if (!isMainAdmin && !canEdit && !isAuthor) {
       res.status(403).json({
@@ -1872,6 +1913,7 @@ export async function addTaskAttachment(req: AuthRequest, res: Response): Promis
       return;
     }
     const attachment = r.parsed[0];
+    if (!attachment.uploadedBy) attachment.uploadedBy = await actorEmployee(req);
 
     task.attachments.push(attachment);
     task.markModified('attachments');
@@ -2329,8 +2371,8 @@ export async function listTasksByProject(req: AuthRequest, res: Response): Promi
 
     if (search) {
       filter.$or = [
-        { title: { $regex: search, $options: 'i' } },
-        { taskId: { $regex: search, $options: 'i' } },
+        { title: { $regex: escapeRegex(String(search)), $options: 'i' } },
+        { taskId: { $regex: escapeRegex(String(search)), $options: 'i' } },
       ];
     }
 
@@ -2374,6 +2416,23 @@ export async function listInternalTasks(
       isDeleted: onlyDeleted === 'true',
       projectId: null,
     };
+
+    // This route is open to everyone, so people without the Tasks module
+    // only see internal tasks they are linked to (assignee / assigner / creator).
+    if (!req.user?.isMainAdmin && !(await req.user?.can('tasks', 'view'))) {
+      const { userId, employeeId } = await actorIds(req);
+      const mine = [employeeId, userId].filter(Boolean);
+      filter.isDeleted = false;
+      filter.$and = [
+        {
+          $or: [
+            { assignedTo: { $in: mine } },
+            { assignedBy: { $in: mine } },
+            { createdBy: { $in: mine } },
+          ],
+        },
+      ];
+    }
 
     if (assignedTo) {
       if (!mongoose.Types.ObjectId.isValid(String(assignedTo))) {
@@ -2422,9 +2481,9 @@ export async function listInternalTasks(
 
     if (search) {
       filter.$or = [
-        { title: { $regex: search, $options: 'i' } },
-        { taskId: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } },
+        { title: { $regex: escapeRegex(String(search)), $options: 'i' } },
+        { taskId: { $regex: escapeRegex(String(search)), $options: 'i' } },
+        { description: { $regex: escapeRegex(String(search)), $options: 'i' } },
       ];
     }
 

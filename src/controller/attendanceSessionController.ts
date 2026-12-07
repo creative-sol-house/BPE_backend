@@ -4,6 +4,9 @@ import AttendanceSession, {
   SLOT_INTERVAL_MIN,
   GRACE_MIN,
   BREAK_LIMIT_MIN,
+  breakLimitOf,
+  liveBreakTotal,
+  isSlotExcused,
 } from '../model/AttendanceSession';
 import Employee from '../model/employee';
 import { AuthRequest } from '../middleware/auth';
@@ -19,7 +22,7 @@ async function resolveMyEmployee(userId: any) {
 async function requireAdmin(req: AuthRequest): Promise<boolean> {
   if (!req.user) throw Object.assign(new Error('Not authenticated'), { status: 401 });
   if (req.user.isMainAdmin) return true;
-  const ok = req.user.can('attendance', 'view');
+  const ok = await req.user.can('attendance', 'view');
   if (!ok) throw Object.assign(new Error('Admin access required'), { status: 403 });
   return true;
 }
@@ -46,14 +49,6 @@ function computeNextSlot(session: any): Date | null {
       .map((c: any) => new Date(c.scheduledFor).getTime())
   );
 
-  const insideBreak = (t: Date) => {
-    for (const b of session.breaks || []) {
-      const s = new Date(b.start).getTime();
-      const e = b.end ? new Date(b.end).getTime() : nowMs;
-      if (t.getTime() > s && t.getTime() < e) return true;
-    }
-    return false;
-  };
 
   let cursor = new Date(session.scheduledStartAt).getTime();
   for (let i = 0; i < 24 * 60; i++) {
@@ -62,7 +57,7 @@ function computeNextSlot(session: any): Date | null {
     const graceCloseMs = slotMs + graceMs;
 
     if (recorded.has(slotMs)) { cursor += intervalMs; continue; }
-    if (insideBreak(slotDate)) { cursor += intervalMs; continue; }
+    if (isSlotExcused(session, slotDate, nowMs)) { cursor += intervalMs; continue; }
     if (graceCloseMs <= nowMs) { cursor += intervalMs; continue; }
     return slotDate;
   }
@@ -71,6 +66,7 @@ function computeNextSlot(session: any): Date | null {
 
 /** Add derived flags to break list for UI. */
 function decorateBreaks(session: any) {
+  const limit = breakLimitOf(session || {});
   const breaks = (session?.breaks || []).map((b: any, idx: number) => ({
     ...(typeof b.toObject === 'function' ? b.toObject() : b),
     index: idx,
@@ -78,17 +74,17 @@ function decorateBreaks(session: any) {
     overLimit:
       typeof b.overLimit === 'boolean'
         ? b.overLimit
-        : (b.durationMin || 0) > BREAK_LIMIT_MIN,
+        : (b.durationMin || 0) > limit,
   }));
 
   const realTotal = breaks.reduce(
     (s: number, b: any) => s + (b.durationMin || 0),
     0
   );
-  const cappedTotal = Math.min(BREAK_LIMIT_MIN, realTotal);
+  const cappedTotal = Math.min(limit, realTotal);
   const needsAdjustment =
     breaks.some((b: any) => b.overLimit) ||
-    realTotal > BREAK_LIMIT_MIN;
+    realTotal > limit;
 
   return { breaks, realTotal, cappedTotal, needsAdjustment };
 }
@@ -113,7 +109,8 @@ export async function startMyDay(req: AuthRequest, res: Response): Promise<void>
       meta: {
         scheduleIntervalMin: session.scheduleIntervalMin || SLOT_INTERVAL_MIN,
         graceMin: GRACE_MIN,
-        breakLimitMin: BREAK_LIMIT_MIN,
+        breakLimitMin: breakLimitOf(session),
+        extraAllowanceMin: session.extraAllowanceMin ?? 0,
         scheduledStartAt: session.scheduledStartAt,
         nextSlotAt: computeNextSlot(session),
       },
@@ -167,8 +164,8 @@ export async function startBreak(req: AuthRequest, res: Response): Promise<void>
       message: 'Break started',
       data: {
         breakUsedMin: session.breakUsedMin,
-        breakLimitMin: BREAK_LIMIT_MIN,
-        remainingBreakMin: Math.max(0, BREAK_LIMIT_MIN - session.breakUsedMin),
+        breakLimitMin: breakLimitOf(session),
+        remainingBreakMin: Math.max(0, breakLimitOf(session) - session.breakUsedMin),
         activeBreak: session.breaks.find((b) => !b.end) ?? null,
         breaks: decorated.breaks,
         realBreakTotalMin: decorated.realTotal,
@@ -212,9 +209,10 @@ export async function endBreak(req: AuthRequest, res: Response): Promise<void> {
       success: true,
       message: 'Break ended',
       data: {
-        breakUsedMin: session.breakUsedMin,          // capped
-        breakLimitMin: BREAK_LIMIT_MIN,
-        remainingBreakMin: Math.max(0, BREAK_LIMIT_MIN - session.breakUsedMin),
+        breakUsedMin: session.breakUsedMin,          // total used (all slices)
+        extraBreakMin: session.extraBreakMin ?? 0,
+        breakLimitMin: breakLimitOf(session),
+        remainingBreakMin: Math.max(0, breakLimitOf(session) - session.breakUsedMin),
         realBreakTotalMin: decorated.realTotal,      // uncapped sum
         breaks: decorated.breaks,
         lastBreak: lastBreak
@@ -271,19 +269,19 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
   try {
     if (!req.user) return void res.status(401).json({ success: false, message: 'Not authenticated' });
 
-    const emp = await resolveMyEmployee(req.user._id);
+    // Employee lookup and slot backfill are independent: run together. The
+    // backfill already loads today's session, so no second read is needed.
+    const [emp, session] = await Promise.all([
+      resolveMyEmployee(req.user._id),
+      AttendanceSession.backfillMissedSlots(req.user._id),
+    ]);
     if (!emp) return void res.status(404).json({ success: false, message: 'No employee record linked' });
 
-    await AttendanceSession.backfillMissedSlots(req.user._id);
-
-    const today = AttendanceSession.normalizeDate(new Date());
-    const session = await AttendanceSession.findOne({
-      user: req.user._id,
-      date: today,
-      isDeleted: false,
-    });
+    const today = AttendanceSession.todayKey();
 
     const onBreak = session ? session.breaks.some((b) => !b.end) : false;
+    const limit = session ? breakLimitOf(session) : BREAK_LIMIT_MIN;
+    const usedNow = session ? liveBreakTotal(session) : 0;
     const decorated = session
       ? decorateBreaks(session)
       : { breaks: [], realTotal: 0, cappedTotal: 0, needsAdjustment: false };
@@ -293,12 +291,16 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
       data: session,
       meta: {
         date: today,
-        breakLimitMin: BREAK_LIMIT_MIN,
+        breakLimitMin: limit,
+        baseAllowanceMin: session?.breakLimitMin ?? BREAK_LIMIT_MIN,
+        extraAllowanceMin: session?.extraAllowanceMin ?? 0,
+        breakUsedLiveMin: usedNow,
+        extraBreakMin: Math.max(0, usedNow - limit),
         slotIntervalMin: session?.scheduleIntervalMin ?? SLOT_INTERVAL_MIN,
         graceMin: GRACE_MIN,
         remainingBreakMin: session
-          ? Math.max(0, BREAK_LIMIT_MIN - session.breakUsedMin)
-          : BREAK_LIMIT_MIN,
+          ? Math.max(0, limit - usedNow)
+          : limit,
         realBreakTotalMin: decorated.realTotal,
         needsAdjustment: decorated.needsAdjustment,
         breaksDecorated: decorated.breaks,
@@ -309,7 +311,6 @@ export async function getMyToday(req: AuthRequest, res: Response): Promise<void>
           ? session.isWorkingDay &&
             session.isActive &&
             !session.endAt &&
-            session.breakUsedMin < BREAK_LIMIT_MIN &&
             !onBreak
           : false,
         canEndBreak: onBreak,   // ← always allowed when on break, even over limit
@@ -627,7 +628,7 @@ export async function adjustBreakDuration(
     const note = typeof req.body?.note === 'string' ? req.body.note.trim() : undefined;
 
     const updated = await AttendanceSession.adjustBreak(
-      rec.user,
+      rec._id,
       breakIndex,
       durationMin,
       req.user!._id,
@@ -662,14 +663,15 @@ export async function adjustBreak(req: AuthRequest, res: Response): Promise<void
     }
 
     const value = Number(req.body?.breakUsedMin);
-    if (!Number.isFinite(value) || value < 0 || value > BREAK_LIMIT_MIN) {
+    if (!Number.isFinite(value) || value < 0 || value > 24 * 60) {
       return void res.status(400).json({
         success: false,
-        message: `breakUsedMin must be 0–${BREAK_LIMIT_MIN}`,
+        message: 'breakUsedMin must be 0–1440',
       });
     }
 
     rec.breakUsedMin = value;
+    rec.extraBreakMin = Math.max(0, value - breakLimitOf(rec));
     if (rec.endAt && rec.startAt) {
       const totalMin = Math.max(
         0,

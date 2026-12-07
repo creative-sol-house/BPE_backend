@@ -4,6 +4,7 @@ import * as authController from '../controller/authController';
 import { authenticate } from '../middleware/auth';
 import {
   authLimiter,
+  loginLimiter,
   authReadLimiter,
   otpResendLimiter,
   forgotPasswordLimiter,
@@ -14,7 +15,7 @@ const router = Router();
 // ─── Sensitive (strict limit) ─────────────────────────────────────────────
 router.post('/register',        authLimiter, authController.register);
 router.post('/verify-otp',      authLimiter, authController.verifyEmailOTP);
-router.post('/login',           authLimiter, authController.login);
+router.post('/login',           loginLimiter, authController.login);
 router.post('/reset-password',  authLimiter, authController.resetPassword);
 
 // ─── Extra-strict (anti-spam) ─────────────────────────────────────────────

@@ -4,9 +4,68 @@ import mongoose, { Document, Schema, Types, Model } from 'mongoose';
 import { DEPARTMENTS, Department, DESIGNATION_MAX_LENGTH } from './constants';
 import bcrypt from 'bcryptjs';
 import { deleteImage } from '../middleware/uploads';
+import { clearAuthUserCache } from '../utils/authUserCache';
 
 export type Gender = 'male' | 'female';
 export type PermissionAction = 'view' | 'add' | 'edit' | 'delete';
+export const ALL_ACTIONS: PermissionAction[] = ['view', 'add', 'edit', 'delete'];
+
+/**
+ * Module keys an admin can grant. Access is per MODULE only: a user who has a
+ * module can do everything inside it (view, add, edit, delete).
+ */
+export const ACCESS_MODULES = [
+  'dashboard',
+  'users',
+  'employees',
+  'attendance',
+  'leaves',
+  'requests',
+  'loans',
+  'payroll',
+  'holidays',
+  'leads',
+  'clients',
+  'proposals',
+  'services',
+  'projects',
+  'tasks',
+  'providers',
+  'accounting',
+] as const;
+
+/** Old module keys folded into the module the backend actually checks. */
+const LEGACY_MODULE_ALIASES: Record<string, string | null> = {
+  roles: null, // Role module removed
+  // These keys were never checked by the API, so they granted nothing; drop them
+  // rather than widen anyone's access.
+  'attendance-session': null,
+  'bank-accounts': null,
+  reports: null,
+};
+
+/**
+ * Turns whatever the client sent (module strings or {module, actions}
+ * objects) into a clean list: one entry per known module, all actions.
+ */
+export function normalizeModuleAccess(input: unknown): IUserPermission[] {
+  if (!Array.isArray(input)) return [];
+  const out = new Set<string>();
+  for (const raw of input) {
+    let key = typeof raw === 'string' ? raw : (raw as any)?.module;
+    if (typeof key !== 'string') continue;
+    key = key.trim().toLowerCase();
+    // An old entry with zero actions granted nothing — keep it that way.
+    if (typeof raw === 'object' && Array.isArray((raw as any).actions) && (raw as any).actions.length === 0) continue;
+    if (key in LEGACY_MODULE_ALIASES) {
+      const mapped = LEGACY_MODULE_ALIASES[key];
+      if (!mapped) continue;
+      key = mapped;
+    }
+    if ((ACCESS_MODULES as readonly string[]).includes(key)) out.add(key);
+  }
+  return [...out].map((module) => ({ module, actions: [...ALL_ACTIONS] }));
+}
 export type UserStatus = 'pending' | 'active' | 'blocked' | 'rejected';
 
 // ─── Sub-documents ────────────────────────────────────────────────────────
@@ -60,6 +119,9 @@ export interface IUser extends Document {
   address?: string;
   emergencyContact?: IEmergencyContact;
   lastLoginAt?: Date;
+
+  /** Admin-assigned daily break allowance (minutes). Mirrors Employee. */
+  breakAllowanceMin?: number;
 
   isDeleted: boolean;
   createdAt: Date;
@@ -219,6 +281,9 @@ const userSchema = new Schema<IUser, IUserModel>(
     emergencyContact: { type: emergencyContactSchema, default: undefined },
     lastLoginAt: { type: Date },
 
+    // Admin-assigned daily break allowance in minutes (mirrors Employee)
+    breakAllowanceMin: { type: Number, default: 60, min: 0, max: 480 },
+
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     isDeleted: { type: Boolean, default: false },
   },
@@ -250,6 +315,24 @@ userSchema.index({ status: 1 });
 userSchema.index({ 'permissions.module': 1 });
 
 // ─── Hooks ────────────────────────────────────────────────────────────────
+// Any write to a user drops the sign-in cache used by `authenticate`, so a
+// block, deactivation or permission change takes effect on the next request.
+userSchema.post('save', () => clearAuthUserCache());
+userSchema.post(
+  [
+    'updateOne',
+    'updateMany',
+    'findOneAndUpdate',
+    'findOneAndReplace',
+    'findOneAndDelete',
+    'replaceOne',
+    'deleteOne',
+    'deleteMany',
+  ],
+  () => clearAuthUserCache()
+);
+userSchema.post('insertMany', () => clearAuthUserCache());
+
 userSchema.pre('save', async function () {
   if (!this.isModified('password')) return;
   // Skip re-hashing if the password is already a bcrypt hash
@@ -260,6 +343,10 @@ userSchema.pre('save', async function () {
 
 userSchema.pre('validate', function () {
   if (this.employeeId === '' || this.employeeId === null) this.employeeId = undefined;
+  // Module access: always stored as one full-access entry per module.
+  if (this.isModified('permissions')) {
+    this.permissions = normalizeModuleAccess(this.permissions) as any;
+  }
 });
 
 userSchema.pre('save', async function () {
@@ -330,7 +417,11 @@ userSchema.post('save', async function (doc) {
       gender: doc.gender,
       dob: doc.dob,
       address: doc.address,
+      emergencyContact: doc.emergencyContact ?? undefined,
       profileImage: doc.profileImage ?? null,
+      // Break allowance is kept identical on User and Employee.
+      breakAllowanceMin:
+        typeof doc.breakAllowanceMin === 'number' ? doc.breakAllowanceMin : 60,
       isActive: doc.isActive && doc.status === 'active',
       isDeleted: false,
     };
@@ -367,18 +458,18 @@ userSchema.methods.comparePassword = function (candidate: string) {
  */
 userSchema.methods.getEffectivePermissions = async function (): Promise<IUserPermission[]> {
   if (this.isMainAdmin) {
-    return [{ module: '*', actions: ['view', 'add', 'edit', 'delete'] }];
+    return [{ module: '*', actions: [...ALL_ACTIONS] }];
   }
-
-  return (this.permissions || []).map((p: { module: string; actions: any }) => ({
-    module: String(p.module).toLowerCase(),
-    actions: [...p.actions] as PermissionAction[],
-  }));
+  return normalizeModuleAccess(this.permissions || []);
 };
 
+/**
+ * Module-level access. The action argument is kept so existing callers keep
+ * working, but it no longer narrows anything: having the module = full access.
+ */
 userSchema.methods.can = async function (
   moduleName: string,
-  action: PermissionAction
+  _action: PermissionAction
 ): Promise<boolean> {
   if (this.isMainAdmin) return true;
   if (!this.isActive) return false;
@@ -386,12 +477,7 @@ userSchema.methods.can = async function (
 
   const module = moduleName.toLowerCase();
   const perms = await this.getEffectivePermissions();
-
-  const wild = perms.find((p: { module: string }) => p.module === '*');
-  if (wild?.actions.includes(action)) return true;
-
-  const entry = perms.find((p: { module: string }) => p.module === module);
-  return !!entry && entry.actions.includes(action);
+  return perms.some((p: { module: string }) => p.module === '*' || p.module === module);
 };
 
 // ─── Statics ──────────────────────────────────────────────────────────────

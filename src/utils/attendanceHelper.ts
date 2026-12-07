@@ -23,6 +23,12 @@ export const ATTENDANCE_RULES = {
   WEEKEND_DAYS: [0] as number[],
 };
 
+/** Office time zone, minutes east of UTC (default Pakistan, UTC+5). */
+export const OFFICE_TZ_OFFSET_MIN = (() => {
+  const v = Number(process.env.ATTENDANCE_TZ_OFFSET_MIN);
+  return Number.isFinite(v) ? v : 300;
+})();
+
 /* ══════════════════════════════════════════════════════════════
    Date helpers — all UTC to match Mongo.
    ══════════════════════════════════════════════════════════════ */
@@ -64,59 +70,82 @@ export function computeWorkedHours(
 }
 
 /* ══════════════════════════════════════════════════════════════
-   Status derivation — 10-minute grace for late
+   Status derivation — per-employee shift, 10-minute grace for late
    ══════════════════════════════════════════════════════════════ */
 
 /**
+ * A finished day counts as a half day when less than this share of the
+ * shift was spent in the office (leaving around half time).
+ */
+export const HALF_DAY_RATIO = (() => {
+  const v = Number(process.env.ATTENDANCE_HALF_DAY_RATIO);
+  return Number.isFinite(v) && v > 0 && v < 1 ? v : 0.6;
+})();
+
+export interface ShiftLike {
+  standardCheckIn?: string | null;
+  standardCheckOut?: string | null;
+}
+
+const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+/** Office wall-clock "HH:mm" on a day key (UTC midnight) → real instant. */
+export function officeClock(day: Date, hhmm: string | null | undefined, fallback: string): Date {
+  // Bad or missing shift times fall back instead of breaking the whole day.
+  const m = HHMM.exec(String(hhmm ?? '').trim()) || HHMM.exec(fallback) || ['', '09', '00'];
+  return new Date(
+    Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate(), Number(m[1]), Number(m[2])) -
+      OFFICE_TZ_OFFSET_MIN * 60_000
+  );
+}
+
+/** Office-local calendar day of an instant, as UTC midnight. */
+export function officeDayKey(at: Date = new Date()): Date {
+  return normalizeDate(new Date(at.getTime() + OFFICE_TZ_OFFSET_MIN * 60_000));
+}
+
+function defaultIn(): string {
+  return `${String(ATTENDANCE_RULES.LATE_AFTER_HOUR).padStart(2, '0')}:${String(ATTENDANCE_RULES.LATE_AFTER_MINUTE).padStart(2, '0')}`;
+}
+
+/** Scheduled start/end of the employee's shift on that day. */
+export function shiftBounds(day: Date, emp?: ShiftLike | null) {
+  const start = officeClock(day, emp?.standardCheckIn, defaultIn());
+  let end = officeClock(day, emp?.standardCheckOut, '18:00');
+  if (end.getTime() <= start.getTime()) end = new Date(end.getTime() + 86_400_000);
+  return { start, end, shiftMin: Math.round((end.getTime() - start.getTime()) / 60_000) };
+}
+
+/**
  * Precedence:
- *   1. No arrival                     → 'absent'
- *   2. Worked hours < HALF_DAY_HOURS  → 'half_day'
- *   3. Arrival > shiftStart + grace   → 'late'  (9:11+ on a 9:00 shift)
- *   4. Otherwise                      → 'present'
+ *   1. No arrival                                   → 'absent'
+ *   2. Day ended with < HALF_DAY_RATIO of the shift  → 'half_day'
+ *   3. Arrival > assigned arrival + 10 min          → 'late'
+ *   4. Otherwise                                    → 'present'
+ *
+ * `emp` carries the employee's assigned arrival/leaving times; without it
+ * the company default (09:00–18:00) is used.
  */
 export function deriveStatus(
   date: Date,
   arrival: Date | null | undefined,
-  departure: Date | null | undefined
+  departure: Date | null | undefined,
+  emp?: ShiftLike | null
 ): AttendanceStatus {
-  // 1. Nothing clocked in
   if (!arrival) return 'absent';
 
-  const hrs = computeWorkedHours(arrival, departure);
-
-  // 2. Less than half a day → half_day (checked before late so a person
-  //    who shows up late AND leaves early is reported as half_day).
-  if (departure && hrs > 0 && hrs < ATTENDANCE_RULES.HALF_DAY_HOURS) {
-    return 'half_day';
+  const { shiftMin } = shiftBounds(date, emp);
+  if (departure) {
+    const officeMin = (departure.getTime() - arrival.getTime()) / 60_000;
+    if (officeMin >= 0 && officeMin < shiftMin * HALF_DAY_RATIO) return 'half_day';
   }
 
-  // 3. Late cutoff = shift start + grace.
-  //    Shift 09:00 + 10min → cutoff is 09:10:00.000 UTC.
-  //    Arrival > cutoff → late.
-  const lateCutoff = new Date(date);
-  lateCutoff.setUTCHours(
-    ATTENDANCE_RULES.LATE_AFTER_HOUR,
-    ATTENDANCE_RULES.LATE_AFTER_MINUTE + ATTENDANCE_RULES.GRACE_MINUTES,
-    0,
-    0
-  );
-
-  if (arrival.getTime() > lateCutoff.getTime()) {
-    return 'late';
-  }
-
-  // 4. On time
+  if (arrival.getTime() > getLateCutoff(date, emp).getTime()) return 'late';
   return 'present';
 }
 
 /** Expose the cutoff for UI display ("grace until 9:10"). */
-export function getLateCutoff(date: Date): Date {
-  const d = new Date(date);
-  d.setUTCHours(
-    ATTENDANCE_RULES.LATE_AFTER_HOUR,
-    ATTENDANCE_RULES.LATE_AFTER_MINUTE + ATTENDANCE_RULES.GRACE_MINUTES,
-    0,
-    0
-  );
-  return d;
+export function getLateCutoff(date: Date, emp?: ShiftLike | null): Date {
+  const { start } = shiftBounds(date, emp);
+  return new Date(start.getTime() + ATTENDANCE_RULES.GRACE_MINUTES * 60_000);
 }

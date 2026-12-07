@@ -14,7 +14,7 @@ import {
 // ══════════════════════════════════════════════════════════════════════════
 // Config
 // ══════════════════════════════════════════════════════════════════════════
-const WEEKEND_DAYS = new Set([0, 6]); // Sun, Sat (JS getUTCDay(): 0=Sun)
+import { loadCalendar } from '../utils/workRules';
 const MONTH_LABELS = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
@@ -56,17 +56,6 @@ function* daysBetween(start: Date, end: Date): Generator<Date> {
   }
 }
 
-/**
- * Look up the Holiday model lazily. If it isn't registered in the project,
- * we degrade gracefully (all weekends treated as holidays, no extra holidays).
- */
-function getHolidayModel(): any {
-  try {
-    return mongoose.model('Holiday');
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Determine the set of holiday dates (YYYY-MM-DD) within the month.
@@ -81,29 +70,12 @@ async function getHolidayKeys(
   const keys = new Set<string>();
   const { start, end } = monthBounds(year, month);
 
-  // Weekends
+  // Weekly off (Sunday) + every active holiday rule, including the
+  // rolling alternate-Saturday cycle.
+  const calendar = await loadCalendar();
   for (const d of daysBetween(start, end)) {
-    if (WEEKEND_DAYS.has(d.getUTCDay())) keys.add(dayKey(d));
+    if (calendar(d)) keys.add(dayKey(d));
   }
-
-  // Holiday model (best-effort)
-  const Holiday = getHolidayModel();
-  if (Holiday) {
-    try {
-      const rows = await Holiday.find({
-        date: { $gte: start, $lte: end },
-        isDeleted: { $ne: true },
-      })
-        .select('date')
-        .lean();
-      for (const r of rows) {
-        if (r?.date) keys.add(dayKey(new Date(r.date)));
-      }
-    } catch {
-      // ignore — fall back to weekends only
-    }
-  }
-
   return keys;
 }
 
@@ -160,12 +132,14 @@ function attendanceCredit(row: any): { credit: number; reason: string } {
     return { credit: 1, reason: 'holiday' };
   }
   if (status === 'leave' || status === 'on_leave') {
+    // Leave taken without balance (or of type "Unpaid") earns nothing.
+    if (row.isPaid === false) return { credit: 0, reason: 'unpaid_leave' };
     return { credit: 1, reason: 'leave' };
   }
   if (status === 'absent') {
     return { credit: 0, reason: 'absent' };
   }
-  if (status === 'present' || (row.arrivalAt && row.departureAt)) {
+  if (status === 'present' || status === 'late' || status === 'wfh' || row.arrivalAt) {
     return { credit: 1, reason: 'present' };
   }
   return { credit: 0, reason: 'unknown' };
@@ -268,7 +242,7 @@ async function computePayroll(
     date: { $gte: start, $lte: end },
   })
     .select(
-      'date status halfDay isHoliday arrivalAt departureAt workedHours isDeleted'
+      'date status halfDay isHoliday isPaid arrivalAt departureAt workedHours isDeleted'
     )
     .lean();
 
@@ -290,14 +264,18 @@ async function computePayroll(
     const row = attByDay.get(k);
     const isHoliday = holidayKeys.has(k);
 
+    // Paid off days (weekly off, alternate Saturday, holidays) are always
+    // credited — the daily rate is based on calendar days.
+    if (isHoliday) {
+      earnedDays += 1;
+      holidayDaysCredited += 1;
+      continue;
+    }
+
     if (!row) {
-      // No attendance row.
-      // - If the day is a weekend/holiday → no credit, no absence.
-      // - If it's a working day → absence (unpaid).
-      if (!isHoliday) {
-        absentDays += 1;
-        absences.push({ date: k, reason: 'no_attendance_row' });
-      }
+      // Working day with no attendance row → absence (unpaid).
+      absentDays += 1;
+      absences.push({ date: k, reason: 'no_attendance_row' });
       continue;
     }
 

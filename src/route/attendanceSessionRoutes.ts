@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
 import * as ctrl from '../controller/attendanceSessionController';
+import { getAttendanceRegister, getMyAttendanceRegister } from '../controller/attendanceRegisterController';
 
 const router = Router(); 
 
@@ -12,6 +13,7 @@ router.use(authenticate);
 router.get   ('/me/today',        ctrl.getMyToday);
 router.get   ('/me/day',          ctrl.getMyDay);
 router.get   ('/me/monthly',      ctrl.getMyMonthly);
+router.get   ('/me/register',     getMyAttendanceRegister);
 router.post  ('/me/start',        ctrl.startMyDay);
 router.post  ('/me/check-in',     ctrl.checkIn);
 router.post  ('/me/break/start',  ctrl.startBreak);
@@ -28,6 +30,7 @@ router.post  ('/me/end',          ctrl.endMyDay);
 // ── Admin (requireAdmin inside controller) ──────────────────
 
 // Static routes MUST come before dynamic `/:id` routes
+router.get   ('/register',                    getAttendanceRegister);
 router.get   ('/stats',                       ctrl.getDayStats);
 router.get   ('/employee/:employeeId/monthly', ctrl.getEmployeeMonthly);
 

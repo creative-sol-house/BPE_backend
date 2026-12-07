@@ -14,6 +14,7 @@ import {
   isValidISODate,
   isWeekend,
   deriveStatus,
+  officeDayKey,
   computeWorkedHours,
 } from '../utils/attendanceHelper';
 
@@ -197,11 +198,11 @@ export async function upsertAttendance(
     if (status === 'leave' || status === 'holiday') {
       finalStatus = status;
     } else if (arr || dep) {
-      finalStatus = deriveStatus(normalizedDate, arr, dep);
+      finalStatus = deriveStatus(normalizedDate, arr, dep, emp);
     } else if (status) {
       finalStatus = status as AttendanceStatus;
     } else {
-      finalStatus = deriveStatus(normalizedDate, arr, dep);
+      finalStatus = deriveStatus(normalizedDate, arr, dep, emp);
     }
 
     const payload = {
@@ -287,11 +288,11 @@ export async function updateAttendanceById(
     } else if (status === 'weekend') {
       finalStatus = 'weekend';
     } else if (arr || dep) {
-      finalStatus = deriveStatus(rec.date, arr, dep);
+      finalStatus = deriveStatus(rec.date, arr, dep, await Employee.findById(rec.employee).select('standardCheckIn standardCheckOut').lean());
     } else if (status) {
       finalStatus = status as AttendanceStatus;
     } else {
-      finalStatus = deriveStatus(rec.date, arr, dep);
+      finalStatus = deriveStatus(rec.date, arr, dep, await Employee.findById(rec.employee).select('standardCheckIn standardCheckOut').lean());
     }
 
     rec.arrivalAt = arr;
@@ -397,13 +398,13 @@ export async function bulkMarkDay(
       ) {
         finalStatus = entry.status;
       } else if (arr || dep) {
-        finalStatus = deriveStatus(normalizedDate, arr, dep);
+        finalStatus = deriveStatus(normalizedDate, arr, dep, emp);
       } else if (entry.status) {
         finalStatus = entry.status;
       } else if (autoDayStatus) {
         finalStatus = autoDayStatus;
       } else {
-        finalStatus = deriveStatus(normalizedDate, arr, dep);
+        finalStatus = deriveStatus(normalizedDate, arr, dep, emp);
       }
 
       const payload = {
@@ -713,7 +714,7 @@ export async function getMyToday(
       return;
     }
 
-    const today = normalizeDate(new Date());
+    const today = officeDayKey();
     const rec = await Attendance.findOne({
       employee: emp._id, date: today, isDeleted: false,
     });
@@ -1177,7 +1178,7 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
       return;
     }
 
-    const today = normalizeDate(new Date());
+    const today = officeDayKey();
 
     const existing = await Attendance.findOne({
       employee: emp._id, date: today,
@@ -1201,7 +1202,7 @@ export async function checkIn(req: AuthRequest, res: Response): Promise<void> {
     let status: AttendanceStatus;
     if (isHoliday) status = 'holiday';
     else if (weekend) status = 'weekend';
-    else status = deriveStatus(today, now, null);
+    else status = deriveStatus(today, now, null, emp);
 
     const payload = {
       employee: emp._id,
@@ -1277,7 +1278,7 @@ export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
       return;
     }
 
-    const today = normalizeDate(new Date());
+    const today = officeDayKey();
 
     const rec = await Attendance.findOne({
       employee: emp._id, date: today, isDeleted: false,
@@ -1313,7 +1314,7 @@ export async function checkOut(req: AuthRequest, res: Response): Promise<void> {
       rec.status !== 'weekend' &&
       rec.status !== 'wfh'
     ) {
-      rec.status = deriveStatus(rec.date, rec.arrivalAt, now);
+      rec.status = deriveStatus(rec.date, rec.arrivalAt, now, emp);
     }
 
     await rec.save();

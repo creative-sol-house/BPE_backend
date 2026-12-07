@@ -9,7 +9,18 @@ import Holiday from './holiday';
 
 export const SLOT_INTERVAL_MIN = 30;
 export const GRACE_MIN = 5;
+/** Fallback daily break allowance when the admin has not assigned a break window. */
 export const BREAK_LIMIT_MIN = 60;   // ← was 75
+
+/**
+ * Office time zone, as minutes east of UTC. Shift times such as "09:00" are
+ * office wall-clock times, so they must be shifted by this offset before they
+ * become real instants. Defaults to Pakistan Standard Time (UTC+5, no DST).
+ */
+export const TZ_OFFSET_MIN = (() => {
+  const v = Number(process.env.ATTENDANCE_TZ_OFFSET_MIN);
+  return Number.isFinite(v) ? v : 300;
+})();
 
 /* ══════════════════════════════════════════════════════════════
    Types
@@ -58,6 +69,11 @@ export interface IAttendanceSession extends Document {
   scheduledStartAt: Date | null;
   scheduleIntervalMin: number;
 
+  /** Admin-assigned break allowance (minutes) for this day. */
+  breakLimitMin: number;
+  /** Extra break minutes granted by approved break requests for this day. */
+  extraAllowanceMin: number;
+
   startAt: Date | null;
   endAt: Date | null;
   isActive: boolean;
@@ -69,11 +85,22 @@ export interface IAttendanceSession extends Document {
   missedCount: number;
 
   breaks: IBreakInterval[];
-  /** Capped total: never exceeds BREAK_LIMIT_MIN in the day total. */
+  /** Total break minutes actually used (all slices, uncapped). */
   breakUsedMin: number;
+  /** Break minutes used beyond the allowance (base + approved extra). */
+  extraBreakMin: number;
 
   workedMin: number;
   workedHours: number;
+
+  /** Shift outcome, kept in step by services/attendanceDaySync. */
+  dayStatus: 'present' | 'late' | 'half_day' | 'absent' | 'holiday' | 'weekend' | null;
+  scheduledEndAt: Date | null;
+  lateByMin: number;
+  earlyArrivalMin: number;
+  overtimeMin: number;
+  extraTimeMin: number;
+  offDayName: string | null;
 
   isDeleted: boolean;
   createdAt: Date;
@@ -87,18 +114,28 @@ export interface SessionMonthlySummary {
   totalBreakMin: number;
   daysPresent: number;
   totalMissed: number;
+  totalOvertimeMin: number;
+  totalEarlyArrivalMin: number;
+  totalExtraTimeMin: number;
+  lateDays: number;
+  halfDays: number;
   days: IAttendanceSession[];
 }
 
 export interface IAttendanceSessionModel extends Model<IAttendanceSession> {
   normalizeDate(d: Date | string): Date;
+  /** Today's date key (UTC midnight of the office-local calendar day). */
+  todayKey(now?: Date): Date;
   startDay(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   checkIn(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   startBreak(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   endBreak(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   endDay(userId: Types.ObjectId | string): Promise<IAttendanceSession>;
   markMissedCheckIns(userId: Types.ObjectId | string): Promise<void>;
-  backfillMissedSlots(userId: Types.ObjectId | string): Promise<void>;
+  /** Records missed / excused slots; returns today's session (or null). */
+  backfillMissedSlots(userId: Types.ObjectId | string): Promise<IAttendanceSession | null>;
+  /** Re-read approved break requests for that day into extraAllowanceMin. */
+  syncApprovedBreakMinutes(employeeId: Types.ObjectId | string, date: Date): Promise<void>;
   getMonthlySummary(
     userId: Types.ObjectId | string,
     monthStart: Date
@@ -129,7 +166,13 @@ function isWeekend(d: Date): boolean {
   return dow === 0;   // Sunday only (Saturday = working day)
 }
 
-function atTimeOnDate(dateUtcMidnight: Date, hhmm: string): Date {
+/** Date key for "today" in the office time zone (stored as UTC midnight). */
+export function todayKey(now: Date = new Date()): Date {
+  return normalizeDate(new Date(now.getTime() + TZ_OFFSET_MIN * 60_000));
+}
+
+/** Office wall-clock "HH:mm" on the given day key → real instant. */
+export function atTimeOnDate(dateUtcMidnight: Date, hhmm: string): Date {
   const m = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm || '');
   const hour = m ? Number(m[1]) : 9;
   const min = m ? Number(m[2]) : 0;
@@ -142,7 +185,7 @@ function atTimeOnDate(dateUtcMidnight: Date, hhmm: string): Date {
       min,
       0,
       0
-    )
+    ) - TZ_OFFSET_MIN * 60_000
   );
 }
 
@@ -154,6 +197,72 @@ function insideAnyBreak(breaks: IBreakInterval[], t: Date, nowMs: number): boole
     if (ms > s && ms < e) return true;
   }
   return false;
+}
+
+/**
+ * A slot needs no marking when the employee was on break at the slot's
+ * start. Breaks can be taken any time, in slices.
+ */
+export function isSlotExcused(
+  s: { breaks?: IBreakInterval[] },
+  slot: Date,
+  nowMs: number
+): boolean {
+  return insideAnyBreak(s.breaks || [], slot, nowMs);
+}
+
+/** Total allowance for the day: base + approved extra. */
+export function breakLimitOf(s: { breakLimitMin?: number | null; extraAllowanceMin?: number | null }): number {
+  const base = typeof s.breakLimitMin === 'number' && s.breakLimitMin >= 0 ? s.breakLimitMin : BREAK_LIMIT_MIN;
+  return base + Math.max(0, s.extraAllowanceMin || 0);
+}
+
+/** Break minutes used so far, counting an open break up to now. */
+export function liveBreakTotal(s: { breaks?: IBreakInterval[] }, nowMs = Date.now()): number {
+  return (s.breaks || []).reduce((sum, b) => {
+    if (b.end) return sum + Math.max(0, b.durationMin || 0);
+    return sum + Math.max(0, Math.floor((nowMs - new Date(b.start).getTime()) / 60_000));
+  }, 0);
+}
+
+/** Fill end/duration/overLimit on a break that is being closed. */
+function closeBreak(session: IAttendanceSession, b: IBreakInterval, at: Date): void {
+  b.end = at;
+  b.durationMin = Math.max(
+    0,
+    Math.round((at.getTime() - new Date(b.start).getTime()) / 60_000)
+  );
+  const total = session.breaks.reduce(
+    (sum, x) => sum + Math.max(0, x === b ? b.durationMin : x.durationMin || 0),
+    0
+  );
+  b.overLimit = total > breakLimitOf(session);
+}
+
+/** Sum of approved break-request minutes for one employee on one day. */
+async function approvedBreakMinutesFor(
+  employeeId: Types.ObjectId | string,
+  date: Date
+): Promise<number> {
+  const { default: EmployeeRequest } = await import('./EmployeeRequest');
+  const rows = await EmployeeRequest.find({
+    employee: employeeId,
+    type: 'break',
+    status: 'approved',
+    'data.breakDate': date,
+  })
+    .select('data.breakMinutes data.approvedBreakMinutes')
+    .lean();
+  return rows.reduce(
+    (sum: number, r: any) =>
+      sum + Math.max(0, Number(r.data?.approvedBreakMinutes ?? r.data?.breakMinutes ?? 0)),
+    0
+  );
+}
+
+function resolveAllowance(emp: any, user?: any): number {
+  const v = emp?.breakAllowanceMin ?? user?.breakAllowanceMin;
+  return typeof v === 'number' && v >= 0 ? v : BREAK_LIMIT_MIN;
 }
 
 function isSlotRecorded(checkIns: ICheckIn[], slotMs: number): boolean {
@@ -170,23 +279,33 @@ function isSlotRecorded(checkIns: ICheckIn[], slotMs: number): boolean {
 
 function resolveShiftStart(emp: any): string {
   const ci = typeof emp?.standardCheckIn === 'string' ? emp.standardCheckIn.trim() : '';
-  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(ci)) return ci;
-
-  const co = typeof emp?.standardCheckOut === 'string' ? emp.standardCheckOut.trim() : '';
-  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(co)) return co;
-
-  return '09:00';
+  return /^([01]\d|2[0-3]):([0-5]\d)$/.test(ci) ? ci : '09:00';
 }
 
-/** Recompute capped breakUsedMin from all break intervals. */
+/** Keep the daily Attendance row (payroll, register) in step with the tracker. */
+async function syncDay(
+  session: IAttendanceSession | null,
+  opts: { clearDeparture?: boolean } = {}
+): Promise<void> {
+  if (!session) return;
+  try {
+    const { syncAttendanceDay } = await import('../services/attendanceDaySync');
+    await syncAttendanceDay(session.employee, session.date, opts);
+  } catch (err) {
+    console.error('attendance day sync failed (non-fatal):', err);
+  }
+}
+
+/** Recompute break totals, extra break and net worked time. */
 function recomputeBreakTotals(session: IAttendanceSession): void {
   const total = session.breaks.reduce(
-    (sum, b) => sum + Math.max(0, b.durationMin || 0),
+    (sum, b) => sum + (b.end ? Math.max(0, b.durationMin || 0) : 0),
     0
   );
-  session.breakUsedMin = Math.min(BREAK_LIMIT_MIN, total);
+  session.breakUsedMin = total;
+  session.extraBreakMin = Math.max(0, total - breakLimitOf(session));
 
-  // Recompute workedMin if day ended
+  // Net worked time = office time (first login → end of day) − all breaks
   if (session.startAt && session.endAt) {
     const totalMin = Math.max(
       0,
@@ -194,7 +313,7 @@ function recomputeBreakTotals(session: IAttendanceSession): void {
         (session.endAt.getTime() - session.startAt.getTime()) / 60_000
       )
     );
-    session.workedMin = Math.max(0, totalMin - session.breakUsedMin);
+    session.workedMin = Math.max(0, totalMin - total);
     session.workedHours = Math.round((session.workedMin / 60) * 100) / 100;
   }
 }
@@ -251,6 +370,9 @@ const AttendanceSessionSchema = new Schema<
     scheduledStartAt: { type: Date, default: null },
     scheduleIntervalMin: { type: Number, default: SLOT_INTERVAL_MIN, min: 1 },
 
+    breakLimitMin: { type: Number, default: BREAK_LIMIT_MIN, min: 0 },
+    extraAllowanceMin: { type: Number, default: 0, min: 0 },
+
     startAt: { type: Date, default: null },
     endAt: { type: Date, default: null },
     isActive: { type: Boolean, default: false },
@@ -262,9 +384,22 @@ const AttendanceSessionSchema = new Schema<
 
     breaks: { type: [BreakIntervalSchema], default: [] },
     breakUsedMin: { type: Number, default: 0, min: 0 },
+    extraBreakMin: { type: Number, default: 0, min: 0 },
 
     workedMin: { type: Number, default: 0, min: 0 },
     workedHours: { type: Number, default: 0, min: 0 },
+
+    dayStatus: {
+      type: String,
+      enum: ['present', 'late', 'half_day', 'absent', 'holiday', 'weekend', null],
+      default: null,
+    },
+    scheduledEndAt: { type: Date, default: null },
+    lateByMin: { type: Number, default: 0, min: 0 },
+    earlyArrivalMin: { type: Number, default: 0, min: 0 },
+    overtimeMin: { type: Number, default: 0, min: 0 },
+    extraTimeMin: { type: Number, default: 0, min: 0 },
+    offDayName: { type: String, default: null },
 
     isDeleted: { type: Boolean, default: false },
   },
@@ -286,17 +421,17 @@ AttendanceSessionSchema.index({ employeeId: 1, date: -1 });
 
 AttendanceSessionSchema.statics.backfillMissedSlots = async function (
   userId: Types.ObjectId | string
-): Promise<void> {
-  const today = normalizeDate(new Date());
+): Promise<IAttendanceSession | null> {
+  const today = todayKey();
 
   const session = await this.findOne({
     user: userId,
     date: today,
     isDeleted: false,
   });
-  if (!session) return;
-  if (!session.isWorkingDay) return;
-  if (!session.scheduledStartAt) return;
+  if (!session) return null;
+  if (!session.isWorkingDay) return session;
+  if (!session.scheduledStartAt) return session;
 
   const intervalMs =
     (session.scheduleIntervalMin || SLOT_INTERVAL_MIN) * 60_000;
@@ -322,7 +457,7 @@ AttendanceSessionSchema.statics.backfillMissedSlots = async function (
     if (!isSlotRecorded(session.checkIns, slotMs)) {
       const slotDate = new Date(slotMs);
 
-      if (insideAnyBreak(session.breaks, slotDate, cutoffMs)) {
+      if (isSlotExcused(session, slotDate, cutoffMs)) {
         session.checkIns.push({
           at: new Date(slotMs),
           scheduledFor: slotDate,
@@ -348,12 +483,31 @@ AttendanceSessionSchema.statics.backfillMissedSlots = async function (
     session.markModified('checkIns');
     await session.save();
   }
+  return session;
+};
+
+AttendanceSessionSchema.statics.syncApprovedBreakMinutes = async function (
+  employeeId: Types.ObjectId | string,
+  date: Date
+): Promise<void> {
+  const day = normalizeDate(date);
+  const session = await this.findOne({ employee: employeeId, date: day, isDeleted: false });
+  if (!session) return; // startDay picks the approval up when the day starts
+  session.extraAllowanceMin = await approvedBreakMinutesFor(employeeId, day);
+  recomputeBreakTotals(session);
+  session.breaks.forEach((b, i) => {
+    if (!b.end) return;
+    const upTo = session.breaks.slice(0, i + 1).reduce((s, x) => s + (x.durationMin || 0), 0);
+    b.overLimit = upTo > breakLimitOf(session);
+  });
+  session.markModified('breaks');
+  await session.save();
 };
 
 AttendanceSessionSchema.statics.markMissedCheckIns = async function (
   userId: Types.ObjectId | string
 ): Promise<void> {
-  return this.backfillMissedSlots(userId);
+  await this.backfillMissedSlots(userId);
 };
 
 /* ══════════════════════════════════════════════════════════════
@@ -363,14 +517,18 @@ AttendanceSessionSchema.statics.markMissedCheckIns = async function (
 AttendanceSessionSchema.statics.startDay = async function (
   userId: Types.ObjectId | string
 ): Promise<IAttendanceSession> {
-  const today = normalizeDate(new Date());
+  const today = todayKey();
 
   const emp = await Employee.findOne({ user: userId, isDeleted: false });
   if (!emp) {
     throw Object.assign(new Error('No employee record linked'), { status: 404 });
   }
 
+  // Slots are anchored to the employee's assigned arrival time — never to
+  // the moment they logged in / opened the dashboard.
   const scheduledStartAt = atTimeOnDate(today, resolveShiftStart(emp));
+  const allowanceMin = resolveAllowance(emp);
+  const extraAllowanceMin = await approvedBreakMinutesFor(emp._id, today);
 
   const holidays = await Holiday.forDate(today);
   const isWorkingDay = !isWeekend(today) && holidays.length === 0;
@@ -380,6 +538,12 @@ AttendanceSessionSchema.statics.startDay = async function (
     date: today,
     isDeleted: false,
   });
+
+  if (session?.endAt) {
+    // Day already ended — auto-start (dashboard load / login) must not
+    // reopen it.
+    return session;
+  }
 
   if (!session) {
     session = new this({
@@ -391,12 +555,15 @@ AttendanceSessionSchema.statics.startDay = async function (
       date: today,
       scheduledStartAt,
       scheduleIntervalMin: SLOT_INTERVAL_MIN,
+      breakLimitMin: allowanceMin,
+      extraAllowanceMin,
       startAt: new Date(),
       isActive: true,
       isWorkingDay,
       checkIns: [],
       breaks: [],
       breakUsedMin: 0,
+      extraBreakMin: 0,
       workedMin: 0,
       workedHours: 0,
       checkInCount: 0,
@@ -406,12 +573,37 @@ AttendanceSessionSchema.statics.startDay = async function (
     session.startAt = session.startAt ?? new Date();
     session.isActive = true;
     session.isWorkingDay = isWorkingDay;
-    if (!session.scheduledStartAt) session.scheduledStartAt = scheduledStartAt;
     if (!session.scheduleIntervalMin) session.scheduleIntervalMin = SLOT_INTERVAL_MIN;
+
+    // Break allowance always follows the admin's current setting and any
+    // approved break requests for today.
+    session.breakLimitMin = allowanceMin;
+    session.extraAllowanceMin = extraAllowanceMin;
+
+    // Re-sync the slot anchor while nothing has been marked yet today. This
+    // picks up admin changes to arrival time and repairs sessions created
+    // with the old UTC anchor.
+    const marked = session.checkIns.some((c) => c.type === 'regular');
+    const anchorChanged =
+      !session.scheduledStartAt ||
+      new Date(session.scheduledStartAt).getTime() !== scheduledStartAt.getTime();
+
+    if (!marked && anchorChanged) {
+      session.scheduledStartAt = scheduledStartAt;
+      // Drop auto-generated slot records; backfill rebuilds them below.
+      session.checkIns = session.checkIns.filter(
+        (c) => c.type !== 'missed' && c.type !== 'break'
+      ) as any;
+      session.missedCount = 0;
+      session.markModified('checkIns');
+    }
+    recomputeBreakTotals(session);
   }
 
   await session.save();
   await this.backfillMissedSlots(userId);
+  // Back at work: an earlier logout no longer ends the day.
+  await syncDay(session, { clearDeparture: true });
 
   return (await this.findById(session._id))!;
 };
@@ -423,7 +615,7 @@ AttendanceSessionSchema.statics.startDay = async function (
 AttendanceSessionSchema.statics.checkIn = async function (
   userId: Types.ObjectId | string
 ): Promise<IAttendanceSession> {
-  const today = normalizeDate(new Date());
+  const today = todayKey();
 
   const session = await this.findOne({
     user: userId,
@@ -438,6 +630,9 @@ AttendanceSessionSchema.statics.checkIn = async function (
   }
   if (!session.scheduledStartAt) {
     throw Object.assign(new Error('Session has no schedule anchor'), { status: 409 });
+  }
+  if (session.breaks.some((b) => !b.end)) {
+    throw Object.assign(new Error('End your break before marking the session'), { status: 409 });
   }
 
   await this.backfillMissedSlots(userId);
@@ -468,8 +663,8 @@ AttendanceSessionSchema.statics.checkIn = async function (
     if (nowMs <= graceCloseMs) {
       const slotDate = new Date(cursor);
       const recorded = isSlotRecorded(fresh.checkIns, cursor);
-      const onBreak = insideAnyBreak(fresh.breaks, slotDate, nowMs);
-      if (!recorded && !onBreak) openSlot = slotDate;
+      const excused = isSlotExcused(fresh, slotDate, nowMs);
+      if (!recorded && !excused) openSlot = slotDate;
       break;
     }
     cursor += intervalMs;
@@ -502,7 +697,7 @@ AttendanceSessionSchema.statics.checkIn = async function (
 AttendanceSessionSchema.statics.startBreak = async function (
   userId: Types.ObjectId | string
 ): Promise<IAttendanceSession> {
-  const today = normalizeDate(new Date());
+  const today = todayKey();
 
   const session = await this.findOne({
     user: userId,
@@ -518,10 +713,8 @@ AttendanceSessionSchema.statics.startBreak = async function (
   if (session.breaks.some((b) => !b.end)) {
     throw Object.assign(new Error('Already on break'), { status: 409 });
   }
-  if (session.breakUsedMin >= BREAK_LIMIT_MIN) {
-    throw Object.assign(new Error('Break limit reached'), { status: 409 });
-  }
-
+  // No hard stop at the allowance: breaks can be taken any time, in
+  // slices. Anything beyond the allowance is recorded as extra break.
   await this.backfillMissedSlots(userId);
 
   const fresh = await this.findById(session._id);
@@ -565,7 +758,7 @@ AttendanceSessionSchema.statics.startBreak = async function (
 AttendanceSessionSchema.statics.endBreak = async function (
   userId: Types.ObjectId | string
 ): Promise<IAttendanceSession> {
-  const today = normalizeDate(new Date());
+  const today = todayKey();
 
   const session = await this.findOne({
     user: userId,
@@ -582,14 +775,7 @@ AttendanceSessionSchema.statics.endBreak = async function (
   }
 
   const now = new Date();
-  const realDurationMin = Math.max(
-    0,
-    Math.round((now.getTime() - new Date(openBreak.start).getTime()) / 60_000)
-  );
-
-  openBreak.end = now;
-  openBreak.durationMin = realDurationMin;
-  openBreak.overLimit = realDurationMin > BREAK_LIMIT_MIN;
+  closeBreak(session, openBreak, now);
 
   session.checkIns.push({
     at: now,
@@ -617,7 +803,7 @@ AttendanceSessionSchema.statics.endBreak = async function (
 AttendanceSessionSchema.statics.endDay = async function (
   userId: Types.ObjectId | string
 ): Promise<IAttendanceSession> {
-  const today = normalizeDate(new Date());
+  const today = todayKey();
 
   const session = await this.findOne({
     user: userId,
@@ -638,14 +824,7 @@ AttendanceSessionSchema.statics.endDay = async function (
   // Close any open break — cap its real duration the same way
   const openBreak = fresh.breaks.find((b) => !b.end);
   if (openBreak) {
-    const now = new Date();
-    const realDurationMin = Math.max(
-      0,
-      Math.round((now.getTime() - new Date(openBreak.start).getTime()) / 60_000)
-    );
-    openBreak.end = now;
-    openBreak.durationMin = realDurationMin;
-    openBreak.overLimit = realDurationMin > BREAK_LIMIT_MIN;
+    closeBreak(fresh, openBreak, new Date());
     fresh.markModified('breaks');
   }
 
@@ -656,7 +835,8 @@ AttendanceSessionSchema.statics.endDay = async function (
   recomputeBreakTotals(fresh);
 
   await fresh.save();
-  return fresh;
+  await syncDay(fresh);
+  return (await this.findById(fresh._id)) ?? fresh;
 };
 
 /* ══════════════════════════════════════════════════════════════
@@ -670,13 +850,17 @@ AttendanceSessionSchema.statics.adjustBreak = async function (
   admin: Types.ObjectId,
   note?: string
 ): Promise<IAttendanceSession> {
-  const today = normalizeDate(new Date());
-
-  const session = await this.findOne({
-    user: userId,
-    date: today,
-    isDeleted: false,
-  });
+  // Accepts a session _id (any day) or, for older callers, a user id (today).
+  const today = todayKey();
+  const session =
+    (Types.ObjectId.isValid(String(userId))
+      ? await this.findOne({ _id: userId, isDeleted: false })
+      : null) ??
+    (await this.findOne({
+      user: userId,
+      date: today,
+      isDeleted: false,
+    }));
   if (!session) {
     throw Object.assign(new Error('Session not found'), { status: 404 });
   }
@@ -689,7 +873,7 @@ AttendanceSessionSchema.statics.adjustBreak = async function (
 
   const b = session.breaks[breakIndex];
   b.durationMin = Math.round(durationMin);
-  b.overLimit = b.durationMin > BREAK_LIMIT_MIN;
+  b.overLimit = b.durationMin > breakLimitOf(session);
   b.adjustedBy = admin;
   b.adjustedAt = new Date();
   b.adjustmentNote = note ?? null;
@@ -699,7 +883,8 @@ AttendanceSessionSchema.statics.adjustBreak = async function (
   recomputeBreakTotals(session);
 
   await session.save();
-  return session;
+  await syncDay(session);
+  return (await this.findById(session._id)) ?? session;
 };
 
 /* ══════════════════════════════════════════════════════════════
@@ -725,6 +910,7 @@ AttendanceSessionSchema.statics.getMonthlySummary = async function (
   const totalBreakMin = days.reduce((s, d) => s + (d.breakUsedMin || 0), 0);
   const totalMissed = days.reduce((s, d) => s + (d.missedCount || 0), 0);
   const daysPresent = days.filter((d) => !!d.startAt).length;
+  const sum = (f: (d: IAttendanceSession) => number) => days.reduce((a, d) => a + (f(d) || 0), 0);
 
   return {
     month: `${y}-${String(m + 1).padStart(2, '0')}`,
@@ -733,11 +919,17 @@ AttendanceSessionSchema.statics.getMonthlySummary = async function (
     totalBreakMin,
     daysPresent,
     totalMissed,
+    totalOvertimeMin: sum((d) => d.overtimeMin),
+    totalEarlyArrivalMin: sum((d) => d.earlyArrivalMin),
+    totalExtraTimeMin: sum((d) => d.extraTimeMin),
+    lateDays: days.filter((d) => d.dayStatus === 'late').length,
+    halfDays: days.filter((d) => d.dayStatus === 'half_day').length,
     days,
   };
 };
 
 AttendanceSessionSchema.statics.normalizeDate = normalizeDate;
+AttendanceSessionSchema.statics.todayKey = todayKey;
 
 /* ══════════════════════════════════════════════════════════════
    Export

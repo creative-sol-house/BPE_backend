@@ -14,7 +14,8 @@ import Loan from '../model/Loan';
 import EmployeeBankAccount from '../model/EmployeeBankAccount';
 import Project from '../model/project';
 import Task, { OPEN_TASK_STATUSES } from '../model/task';
-import Holiday from '../model/holiday';
+import { loadCalendar, officeDayKey } from '../utils/workRules';
+import { parseEmergencyContact } from './employeeController';
 import { AuthRequest } from '../middleware/auth';
 import {
   computeProgress,
@@ -60,6 +61,33 @@ async function resolveSelf(
     user: req.user._id,
     isDeleted: false,
   });
+  if (!emp) {
+    bad(res, 'Employee record not found', 404);
+    return null;
+  }
+  return emp;
+}
+
+/**
+ * Read-only variant: one round trip that also brings the linked user's
+ * fields, instead of a lookup followed by a second populate query.
+ */
+async function resolveSelfPopulated(
+  req: AuthRequest,
+  res: Response,
+  userFields: string
+): Promise<any | null> {
+  if (!req.user) {
+    bad(res, 'Not authenticated', 401);
+    return null;
+  }
+  if (!req.user.isEmployee) {
+    bad(res, 'You do not have an employee record', 404);
+    return null;
+  }
+  const emp = await Employee.findOne({ user: req.user._id, isDeleted: false })
+    .populate({ path: 'user', select: userFields })
+    .lean({ virtuals: true, getters: true });
   if (!emp) {
     bad(res, 'Employee record not found', 404);
     return null;
@@ -135,18 +163,13 @@ export async function getDashboard(
   res: Response
 ): Promise<void> {
   try {
-    const baseEmp = await resolveSelf(req, res);
-    if (!baseEmp) return;
-
-    // Populate `user` so the profile block can include username
-    const emp = (await Employee.findById(baseEmp._id)
-      .populate('user', 'username email')
-      .lean()) as any;
+    // One query: employee + linked user (username for the profile block)
+    const emp = await resolveSelfPopulated(req, res, 'username email');
+    if (!emp) return;
 
     const now = new Date();
-    const today = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
-    );
+    // Office-local day (PKT), so early-morning visits land on the right date.
+    const today = officeDayKey(now);
     const { start: monthStart, end: monthEnd } = monthBounds(
       now.getUTCFullYear(),
       now.getUTCMonth() + 1
@@ -164,7 +187,7 @@ export async function getDashboard(
       projects,
       taskCounts,
       dueThisMonth,
-      upcomingHolidays,
+      calendar,
     ] = await Promise.all([
       // Today's attendance row (may be null if not yet marked)
       Attendance.findOne({
@@ -269,20 +292,21 @@ export async function getDashboard(
         now.getUTCMonth() + 1
       ).catch(() => []),
 
-      // Upcoming holidays in the next 30 days
-      Holiday.find({
-        isDeleted: false,
-        isActive: true,
-        date: {
-          $gte: today,
-          $lte: new Date(today.getTime() + 30 * 86_400_000),
-        },
-      })
-        .select('name date pattern')
-        .sort({ date: 1 })
-        .limit(5)
-        .lean(),
+      // Holiday rules (cached) — expanded below into upcoming off days
+      loadCalendar(),
     ]);
+
+    // Upcoming off days in the next 30 days: holidays and alternate
+    // Saturdays (plain Sundays are left out to keep the list useful).
+    const upcomingHolidays: { _id: string; name: string; date: Date; pattern: string }[] = [];
+    for (let i = 0; i <= 30 && upcomingHolidays.length < 5; i++) {
+      const d = new Date(today.getTime() + i * 86_400_000);
+      const off = calendar(d);
+      if (off?.kind === 'holiday') {
+        upcomingHolidays.push({ _id: d.toISOString().slice(0, 10), name: off.name, date: d, pattern: 'holiday' });
+      }
+    }
+    const todayOff = calendar(today);
 
     // ── Attendance summary for the month ────────────────────────────────
     const byStatus: Record<string, number> = {
@@ -368,6 +392,7 @@ export async function getDashboard(
           dateOfJoining: emp.dateOfJoining,
           standardCheckIn: emp.standardCheckIn,
           standardCheckOut: emp.standardCheckOut,
+          breakAllowanceMin: (emp as any).breakAllowanceMin ?? 60,
           profileImage: emp.profileImage,
           salaryStructure: emp.salaryStructure,
           basicSalary: emp.basicSalary,
@@ -384,8 +409,8 @@ export async function getDashboard(
         today: {
           attendance: todayAttendance,
           isMarked: !!todayAttendance,
-          isWeekend:
-            today.getUTCDay() === 0 || today.getUTCDay() === 6,
+          isWeekend: !!todayOff,
+          offDay: todayOff,
         },
 
         attendanceThisMonth: {
@@ -480,14 +505,14 @@ export async function getMyProfile(
   res: Response
 ): Promise<void> {
   try {
-    const emp = await resolveSelf(req, res);
-    if (!emp) return;
+    // One query: employee + linked user (`employee.user.username`).
+    const hydrated: any = await resolveSelfPopulated(req, res, 'username email emergencyContact');
+    if (!hydrated) return;
 
-    // Populate `user` so the frontend can read `employee.user.username`.
-    // `virtuals/getters` keeps any derived fields working after lean().
-    const hydrated = await Employee.findById(emp._id)
-      .populate({ path: 'user', select: 'username email' })
-      .lean({ virtuals: true, getters: true });
+    // Older records kept the emergency contact on the User only.
+    if (hydrated && !hydrated.emergencyContact?.name && hydrated.user?.emergencyContact?.name) {
+      hydrated.emergencyContact = hydrated.user.emergencyContact;
+    }
 
     res.json({ success: true, data: hydrated });
   } catch (err: any) {
@@ -546,9 +571,13 @@ export async function updateMyProfile(
     if (body.profileImage !== undefined) {
       emp.profileImage = body.profileImage || null;
     }
-    if (body.emergencyContact !== undefined) {
-      // Employee model may not have this field — store defensively
-      (emp as any).emergencyContact = body.emergencyContact || undefined;
+    const emergencyRes = parseEmergencyContact(body.emergencyContact);
+    if (!emergencyRes.ok) {
+      bad(res, emergencyRes.message);
+      return;
+    }
+    if (emergencyRes.changed) {
+      emp.emergencyContact = (emergencyRes.value ?? undefined) as any;
       emp.markModified('emergencyContact');
     }
 
@@ -562,8 +591,8 @@ export async function updateMyProfile(
       if (body.address !== undefined) userPatch.address = emp.address;
       if (body.profileImage !== undefined)
         userPatch.profileImage = emp.profileImage;
-      if (body.emergencyContact !== undefined)
-        userPatch.emergencyContact = (emp as any).emergencyContact;
+      if (emergencyRes.changed)
+        userPatch.emergencyContact = emergencyRes.value ?? null;
 
       if (Object.keys(userPatch).length && emp.user) {
         await User.updateOne({ _id: emp.user }, { $set: userPatch });
@@ -904,8 +933,8 @@ export async function getMyTasks(
 
     if (search) {
       filter.$or = [
-        { title: { $regex: String(search), $options: 'i' } },
-        { taskId: { $regex: String(search), $options: 'i' } },
+        { title: { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+        { taskId: { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
       ];
     }
 
@@ -1077,9 +1106,9 @@ export async function getMyProjectsSelf(
       filter.$and = [
         {
           $or: [
-            { name: { $regex: String(search), $options: 'i' } },
-            { projectId: { $regex: String(search), $options: 'i' } },
-            { description: { $regex: String(search), $options: 'i' } },
+            { name: { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+            { projectId: { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+            { description: { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
           ],
         },
       ];

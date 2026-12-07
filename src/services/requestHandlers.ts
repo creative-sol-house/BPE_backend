@@ -32,17 +32,24 @@ async function upsertAttendanceDay(
 
   const date = toMidnightUTC(day);
 
-  const existing = await Attendance.findOne({
-    employee: employee._id,
-    date,
-    isDeleted: false,
-  });
+  // Include soft-deleted rows: (employee, date) is unique, so a deleted row
+  // must be revived rather than duplicated.
+  const existing = await Attendance.findOne({ employee: employee._id, date });
 
   if (existing) {
-    if (existing.status === 'holiday' || existing.status === 'weekend') {
+    if (!existing.isDeleted && (existing.status === 'holiday' || existing.status === 'weekend')) {
       return 'skipped';
     }
-    Object.assign(existing, patch);
+    Object.assign(existing, {
+      isDeleted: false,
+      lateByMin: 0,
+      earlyArrivalMin: 0,
+      overtimeMin: 0,
+      extraTimeMin: 0,
+      breakMin: 0,
+      netWorkMin: 0,
+      ...patch,
+    });
     await existing.save();
     return 'updated';
   }
@@ -89,18 +96,63 @@ async function applyLeaveEffects(
   const halfDay = req.data.halfDay ?? null;
   const isHalfDay = halfDay !== null && workingDates.length === 1;
 
+  // ── Split into paid (covered by balance) and unpaid days ────────────
+  // Requests are allowed with no balance left; whatever the balance does
+  // not cover is taken as unpaid leave. Type "Unpaid" is always unpaid.
+  const fullEmployee = await Employee.findOne({
+    _id: req.employee,
+    isDeleted: false,
+  });
+  const type = (req.data.leaveType ?? '').trim().toLowerCase();
+  const alwaysUnpaid = type === 'unpaid' || type === 'unpaid leave';
+  const dayValue = isHalfDay ? 0.5 : 1;
+
+  const paidByDate = new Map<string, boolean>();
+  let paidDays = 0;
+  let unpaidDays = 0;
+  let touched = 0;
+
+  for (const d of workingDates) {
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth() + 1;
+    let paid = false;
+    if (!alwaysUnpaid && fullEmployee) {
+      const slot = fullEmployee.leaveAllocations.find(
+        (a) => a.type.trim().toLowerCase() === type && a.year === y && a.month === m
+      );
+      if (slot) {
+        const remaining = (slot.days || 0) + (slot.carriedForward || 0) - (slot.used || 0);
+        if (remaining >= dayValue - 1e-9) {
+          slot.used = +(slot.used + dayValue).toFixed(2);
+          paid = true;
+          touched++;
+        }
+      }
+    }
+    paidByDate.set(d.toISOString().slice(0, 10), paid);
+    if (paid) paidDays += dayValue;
+    else unpaidDays += dayValue;
+  }
+
+  if (fullEmployee && touched > 0) {
+    fullEmployee.markModified('leaveAllocations');
+    await fullEmployee.save();
+  }
+
   let created = 0;
   let updated = 0;
   let skipped = 0;
 
   for (const d of workingDates) {
+    const paid = paidByDate.get(d.toISOString().slice(0, 10)) ?? false;
     const res = await upsertAttendanceDay(employee, d, {
       status: 'leave',
+      isPaid: paid,
       arrivalAt: null,
       departureAt: null,
       workedHours: 0,
       source: 'auto',
-      notes: `Leave: ${req.data.leaveType}${
+      notes: `${paid ? '' : 'Unpaid '}Leave: ${req.data.leaveType}${
         isHalfDay ? ` (half-day ${halfDay})` : ''
       }`,
     });
@@ -109,46 +161,13 @@ async function applyLeaveEffects(
     else skipped++;
   }
 
-  const fullEmployee = await Employee.findOne({
-    _id: req.employee,
-    isDeleted: false,
-  });
-  let touched = 0;
-
-  if (fullEmployee) {
-    const type = (req.data.leaveType ?? '').trim().toLowerCase();
-
-    const groups = new Map<
-      string,
-      { year: number; month: number; days: number }
-    >();
-    for (const d of workingDates) {
-      const y = d.getUTCFullYear();
-      const m = d.getUTCMonth() + 1;
-      const key = `${y}-${m}`;
-      const g = groups.get(key) ?? { year: y, month: m, days: 0 };
-      g.days += isHalfDay ? 0.5 : 1;
-      groups.set(key, g);
-    }
-
-    for (const g of groups.values()) {
-      const idx = fullEmployee.leaveAllocations.findIndex(
-        (a) =>
-          a.type.trim().toLowerCase() === type &&
-          a.year === g.year &&
-          a.month === g.month
-      );
-      if (idx !== -1) {
-        const slot = fullEmployee.leaveAllocations[idx];
-        slot.used = +(slot.used + g.days).toFixed(2);
-        touched++;
-      }
-    }
-
-    if (touched > 0) {
-      fullEmployee.markModified('leaveAllocations');
-      await fullEmployee.save();
-    }
+  // Record the split on the request so HR and the employee can see it.
+  try {
+    (req.data as any).paidDays = +paidDays.toFixed(2);
+    (req.data as any).unpaidDays = +unpaidDays.toFixed(2);
+    (req as any).markModified?.('data');
+  } catch {
+    /* non-fatal */
   }
 
   return {
@@ -156,7 +175,13 @@ async function applyLeaveEffects(
     attendanceRowsUpdated: updated,
     leaveAllocationRowsTouched: touched,
     appliedAt: new Date(),
-    notes: skipped > 0 ? `${skipped} row(s) skipped (holiday/weekend)` : undefined,
+    notes:
+      [
+        unpaidDays > 0 ? `${unpaidDays} day(s) unpaid (no balance)` : '',
+        skipped > 0 ? `${skipped} row(s) skipped (holiday/weekend)` : '',
+      ]
+        .filter(Boolean)
+        .join('; ') || undefined,
   };
 }
 

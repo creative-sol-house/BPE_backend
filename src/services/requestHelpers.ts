@@ -2,6 +2,8 @@
 import mongoose, { Types } from 'mongoose';
 import EmployeeRequest from '../model/EmployeeRequest';
 import Employee, { type ILeaveAllocation } from '../model/employee';
+import { ATTENDANCE_RULES } from '../utils/attendanceHelper';
+import { loadCalendar } from '../utils/workRules';
 
 // ══════════════════════════════════════════════════════════════════════════
 // DATE HELPERS
@@ -23,38 +25,22 @@ export function eachDayUTC(from: Date, to: Date): Date[] {
   return out;
 }
 
-export const WEEKEND_DAYS = new Set<number>([0, 6]);
+/** Weekly off days (Sunday). Alternate Saturdays come from Holiday rules. */
+export const WEEKEND_DAYS = new Set<number>(ATTENDANCE_RULES.WEEKEND_DAYS);
 
 export function isWeekend(d: Date): boolean {
   return WEEKEND_DAYS.has(d.getUTCDay());
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// HOLIDAYS
+// HOLIDAYS — every active rule (one-off, weekly, alternate Saturday, …)
 // ══════════════════════════════════════════════════════════════════════════
 export async function loadHolidaySet(days: Date[]): Promise<Set<string>> {
   const set = new Set<string>();
   if (days.length === 0) return set;
-
-  let Holiday: any = null;
-  try {
-    Holiday = mongoose.model('Holiday');
-  } catch {
-    return set;
-  }
-
-  const from = days[0];
-  const to = days[days.length - 1];
-
-  const rows = await Holiday.find({
-    date: { $gte: from, $lte: to },
-    isDeleted: { $ne: true },
-  })
-    .select('date')
-    .lean();
-
-  for (const r of rows) {
-    set.add(toMidnightUTC(r.date).toISOString().slice(0, 10));
+  const calendar = await loadCalendar();
+  for (const d of days) {
+    if (calendar(d)?.kind === 'holiday') set.add(toMidnightUTC(d).toISOString().slice(0, 10));
   }
   return set;
 }

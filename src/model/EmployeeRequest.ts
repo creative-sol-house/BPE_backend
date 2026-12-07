@@ -12,7 +12,8 @@ export type RequestType =
   | 'experience_letter'
   | 'permission'
   | 'wfh'
-  | 'overtime';                    // ← NEW
+  | 'overtime'                     // ← NEW
+  | 'break';                       // extra break minutes
 
 export const REQUEST_TYPES: RequestType[] = [
   'leave',
@@ -25,6 +26,7 @@ export const REQUEST_TYPES: RequestType[] = [
   'permission',
   'wfh',
   'overtime',                      // ← NEW
+  'break',
 ];
 
 export type RequestStatus =
@@ -63,6 +65,9 @@ export interface IRequestTypeData {
   days?: number;
   halfDay?: 'first' | 'second' | null;
   reason?: string;
+  /** Filled on approval: days covered by paid balance vs. taken unpaid. */
+  paidDays?: number;
+  unpaidDays?: number;
 
   // ── wfh ──
   // reuses fromDate, toDate, days, reason
@@ -108,6 +113,13 @@ export interface IRequestTypeData {
   approvedOvertimeHours?: number;
   approvedOvertimeRatePerHour?: number;
   approvedOvertimeAmount?: number;
+
+  // ── break (extra break minutes for one day, past or future) ──────────
+  breakDate?: Date;               // UTC midnight of the day
+  breakFromTime?: string;         // optional "HH:mm"
+  breakToTime?: string;           // optional "HH:mm"
+  breakMinutes?: number;          // minutes requested
+  approvedBreakMinutes?: number;  // set on approval (approver may adjust)
 }
 
 // ─── Main document ────────────────────────────────────────────────────────
@@ -177,6 +189,8 @@ const typeDataSchema = new Schema<IRequestTypeData>(
     fromDate: { type: Date },
     toDate: { type: Date },
     days: { type: Number, min: 0, max: 365 },
+    paidDays: { type: Number, min: 0, max: 365 },
+    unpaidDays: { type: Number, min: 0, max: 365 },
     halfDay: {
       type: String,
       enum: ['first', 'second', null],
@@ -242,6 +256,19 @@ const typeDataSchema = new Schema<IRequestTypeData>(
     approvedOvertimeHours: { type: Number, min: 0, max: 24 },
     approvedOvertimeRatePerHour: { type: Number, min: 0 },
     approvedOvertimeAmount: { type: Number, min: 0 },
+
+    // ── break ────────────────────────────────────────────────────────────
+    breakDate: { type: Date },
+    breakFromTime: {
+      type: String,
+      match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'breakFromTime must be HH:mm'],
+    },
+    breakToTime: {
+      type: String,
+      match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'breakToTime must be HH:mm'],
+    },
+    breakMinutes: { type: Number, min: 1, max: 480 },
+    approvedBreakMinutes: { type: Number, min: 0, max: 480 },
   },
   { _id: false }
 );
@@ -329,6 +356,7 @@ employeeRequestSchema.index({ employee: 1, status: 1, createdAt: -1 });
 employeeRequestSchema.index({ type: 1, status: 1, createdAt: -1 });
 employeeRequestSchema.index({ 'data.fromDate': 1, 'data.toDate': 1 });
 employeeRequestSchema.index({ 'data.overtimeDate': 1 });      // ← NEW
+employeeRequestSchema.index({ 'data.breakDate': 1, employee: 1 });
 employeeRequestSchema.index({ isDeleted: 1, createdAt: -1 });
 
 // ─── Validation: type-specific required fields ────────────────────────────
@@ -374,6 +402,11 @@ employeeRequestSchema.pre('validate', function () {
 
     case 'asset':
       check(!d.assetType, 'asset: assetType is required');
+      break;
+
+    case 'break':
+      check(!d.breakDate, 'break: breakDate is required');
+      check(!(Number(d.breakMinutes) > 0), 'break: breakMinutes is required');
       break;
 
     case 'overtime':                                              // ← NEW

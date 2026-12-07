@@ -127,6 +127,12 @@ export const ACCOUNT_SUBTYPES: AccountSubType[] = [
 ];
 export const NORMAL_BALANCES: NormalBalance[] = ['debit', 'credit'];
 export const JOURNAL_ENTRY_STATUSES: JournalEntryStatus[] = ['draft', 'posted', 'reversed'];
+/**
+ * Statuses that count in the general ledger. A reversed entry stays in the
+ * books next to its reversal entry so the two cancel out; leaving it out
+ * would make reports show the reversal on its own.
+ */
+export const GL_STATUSES: JournalEntryStatus[] = ['posted', 'reversed'];
 export const JOURNAL_ENTRY_SOURCES: JournalEntrySource[] = [
   'manual', 'proposal', 'invoice', 'payment', 'provider_expense',
   'loan', 'payroll', 'depreciation', 'opening_balance',
@@ -193,7 +199,10 @@ export const DEFAULT_ACCOUNTING_CONFIG: IAccountingConfig = {
   defaultTaxLabel: 'Tax',
   enableAutoPosting: false,
   requireBalancedEntries: true,
-  allowBackdatedEntries: false,
+  // Backdating was blocked with a 0-day limit, so any payment, invoice or bill
+  // dated before today silently failed to post. Closed/locked fiscal periods
+  // still protect finished months.
+  allowBackdatedEntries: true,
   backdateDaysLimit: 0,
   invoiceNumberPrefix: 'INV',
   paymentNumberPrefix: 'PAY',
@@ -1760,6 +1769,8 @@ export interface IBuildJournalInput {
   source: JournalEntrySource;
   referenceType?: ReferenceType;
   referenceId?: Types.ObjectId | null;
+  /** Free-text tag, e.g. ACCRUAL / SETTLEMENT for supplier bills. */
+  reference?: string;
   currency?: string;
   lines: Array<{
     accountCode: string;
@@ -1815,6 +1826,7 @@ export async function buildJournalEntry(input: IBuildJournalInput) {
     source: input.source,
     referenceType: input.referenceType,
     referenceId: input.referenceId ?? null,
+    reference: input.reference,
     currency: input.currency ?? getAccountingConfig().defaultCurrency,
     lines,
     status: 'draft' as JournalEntryStatus,
@@ -1904,18 +1916,80 @@ export async function reverseJournalEntry(
   return reversal;
 }
 
-export async function updateAccountBalances(entry: IJournalEntry): Promise<void> {
+/**
+ * Change in an account's balance for one journal line, in the account's own
+ * normal direction (so revenue, liabilities and equity grow when credited,
+ * matching how openingBalance is entered and how the chart of accounts shows it).
+ */
+export function balanceDelta(
+  normalBalance: NormalBalance | undefined,
+  debit: number,
+  credit: number
+): number {
+  const d = Number(debit) || 0;
+  const c = Number(credit) || 0;
+  return normalBalance === 'credit' ? c - d : d - c;
+}
+
+/**
+ * Apply (sign = 1) or undo (sign = -1) a posted entry on Account.currentBalance.
+ */
+export async function updateAccountBalances(
+  entry: Pick<IJournalEntry, 'lines'>,
+  sign: 1 | -1 = 1
+): Promise<void> {
+  const ids = entry.lines.map((l) => l.accountId);
+  const accounts = await Account.find({ _id: { $in: ids } })
+    .select('normalBalance')
+    .lean();
+  const normal = new Map(accounts.map((a) => [String(a._id), a.normalBalance]));
+
   const updates = entry.lines.map((line) => ({
     updateOne: {
       filter: { _id: line.accountId },
       update: {
         $inc: {
-          currentBalance: line.debit > 0 ? line.debit : -line.credit,
+          currentBalance: round2(
+            sign * balanceDelta(normal.get(String(line.accountId)), line.debit, line.credit)
+          ),
         },
       },
     },
   }));
   if (updates.length) await Account.bulkWrite(updates);
+}
+
+/**
+ * Rebuild every account's currentBalance from openingBalance plus all posted
+ * journal lines. Repairs balances written by the old sign logic.
+ */
+export async function recalculateAccountBalances(): Promise<{ updated: number }> {
+  const sums = await JournalEntry.aggregate([
+    { $match: { status: { $in: GL_STATUSES }, isDeleted: false } },
+    { $unwind: '$lines' },
+    {
+      $group: {
+        _id: '$lines.accountId',
+        debit: { $sum: '$lines.debit' },
+        credit: { $sum: '$lines.credit' },
+      },
+    },
+  ]);
+  const sumMap = new Map(sums.map((r: any) => [String(r._id), r]));
+  const accounts = await Account.find({}).select('normalBalance openingBalance').lean();
+
+  const ops = accounts.map((a) => {
+    const s: any = sumMap.get(String(a._id));
+    const moved = s ? balanceDelta(a.normalBalance, s.debit, s.credit) : 0;
+    return {
+      updateOne: {
+        filter: { _id: a._id },
+        update: { $set: { currentBalance: round2((a.openingBalance || 0) + moved) } },
+      },
+    };
+  });
+  if (ops.length) await Account.bulkWrite(ops);
+  return { updated: ops.length };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2085,7 +2159,7 @@ export async function getTrialBalance(
   const result = await JournalEntry.aggregate([
     {
       $match: {
-        status: 'posted',
+        status: { $in: GL_STATUSES },
         isDeleted: false,
         fiscalYear,
         fiscalPeriod,

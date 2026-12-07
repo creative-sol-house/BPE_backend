@@ -38,7 +38,19 @@ import {
   getReceivablesAging,
   getPayablesAging,
   round2,
+  GL_STATUSES,
+  updateAccountBalances,
+  recalculateAccountBalances,
 } from '../model/accounting';
+import {
+  postInvoiceToGL,
+  syncInvoiceGL,
+  findLiveEntries,
+  unpostPayment,
+  applyPaymentToBank,
+  syncProviderExpenseGL,
+} from '../services/glPosting';
+import { PAYMENT_METHODS as EXPENSE_PAYMENT_METHODS } from '../model/ProviderExpense';
 import Client from '../model/client';
 import Provider from '../model/Provider';
 import ProviderExpense from '../model/ProviderExpense';
@@ -1015,15 +1027,7 @@ export async function postJournalEntryHandler(req: AuthRequest, res: Response): 
     entry.updatedBy = req.user?._id ?? null;
     await entry.save();
 
-    const updates = entry.lines.map((line) => ({
-      updateOne: {
-        filter: { _id: line.accountId },
-        update: {
-          $inc: { currentBalance: line.debit > 0 ? line.debit : -line.credit },
-        },
-      },
-    }));
-    if (updates.length) await Account.bulkWrite(updates);
+    await updateAccountBalances(entry);
 
     ok(res, entry, 'Journal entry posted');
   } catch (err: any) {
@@ -1071,11 +1075,21 @@ export async function deleteJournalEntry(req: AuthRequest, res: Response): Promi
       bad(res, 'Only main admin can delete posted entries. Use reverse instead.');
       return;
     }
+    if (entry.status === 'reversed' || entry.reversalOf) {
+      // Deleting one half of a reversal pair would leave the other half
+      // moving the books on its own.
+      bad(res, 'Reversed entries and their reversals stay in the books as an audit trail.');
+      return;
+    }
 
+    const wasPosted = entry.status === 'posted';
     entry.isDeleted = true;
     entry.deletedAt = new Date();
     entry.updatedBy = req.user?._id ?? null;
     await entry.save();
+
+    // A posted entry already moved account balances; take that back out.
+    if (wasPosted) await updateAccountBalances(entry, -1);
 
     ok(res, null, 'Journal entry deleted');
   } catch (err: any) {
@@ -1296,50 +1310,20 @@ export async function createInvoice(req: AuthRequest, res: Response): Promise<vo
 
     await invoice.save();
 
+    let postWarning = '';
     if (autoPost === true) {
-      const arAccount = await Account.findOne({ isReceivable: true, isControlAccount: true, isDeleted: false });
-      if (arAccount) {
-        const revenueCode = '4010';
-        try {
-          const je = await postJournalEntry({
-            entryDate: invoice.issueDate,
-            description: `Invoice ${invoice.invoiceNumber}`,
-            source: 'invoice',
-            referenceType: 'Invoice',
-            referenceId: invoice._id,
-            currency: invoice.currency,
-            lines: [
-              { accountCode: arAccount.accountId, debit: invoice.totalAmount, clientId: invoice.clientId, invoiceId: invoice._id },
-              { accountCode: revenueCode, credit: invoice.totalAmount, clientId: invoice.clientId, invoiceId: invoice._id },
-            ],
-            createdBy: req.user?._id ?? null,
-          });
-
-          invoice.journalEntryId = je._id;
-          invoice.status = 'sent';
-          await invoice.save();
-
-          await postLedgerEntry({
-            accountCode: arAccount.accountId,
-            partyType: 'client',
-            clientId: invoice.clientId,
-            journalEntryId: je._id,
-            entryDate: invoice.issueDate,
-            description: `Invoice ${invoice.invoiceNumber}`,
-            reference: invoice.invoiceNumber,
-            referenceType: 'Invoice',
-            referenceId: invoice._id,
-            debit: invoice.totalAmount,
-            dueDate: invoice.dueDate,
-            invoiceId: invoice._id,
-          });
-        } catch (postErr: any) {
-          console.warn('Auto-post invoice failed:', postErr.message);
-        }
+      try {
+        await postInvoiceToGL(invoice, req.user?._id ?? null);
+        invoice.status = 'sent';
+        await invoice.save();
+      } catch (postErr: any) {
+        // Used to fail silently (e.g. hard-coded revenue account 4010 missing).
+        console.warn('Auto-post invoice failed:', postErr.message);
+        postWarning = ` (not posted to the books: ${postErr.message})`;
       }
     }
 
-    ok(res, invoice, 'Invoice created', 201);
+    ok(res, invoice, `Invoice created${postWarning}`, 201);
   } catch (err: any) {
     console.error('createInvoice error:', err);
     if (err?.name === 'ValidationError') {
@@ -1436,7 +1420,21 @@ export async function updateInvoice(req: AuthRequest, res: Response): Promise<vo
     invoice.updatedBy = req.user?._id ?? null;
     await invoice.save();
 
-    ok(res, invoice, 'Invoice updated');
+    // An invoice already in the books must follow its new total/date/status,
+    // otherwise receivables and revenue keep the old figure.
+    let postWarning = '';
+    try {
+      const live = await findLiveEntries('Invoice', invoice._id, { source: 'invoice' });
+      if (live.length || invoice.status !== 'draft') {
+        await syncInvoiceGL(invoice, req.user?._id ?? null);
+        await invoice.save();
+      }
+    } catch (postErr: any) {
+      console.warn('Invoice GL sync failed:', postErr.message);
+      postWarning = ` (books not updated: ${postErr.message})`;
+    }
+
+    ok(res, invoice, `Invoice updated${postWarning}`);
   } catch (err: any) {
     console.error('updateInvoice error:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -1465,6 +1463,14 @@ export async function deleteInvoice(req: AuthRequest, res: Response): Promise<vo
     invoice.deletedAt = new Date();
     invoice.updatedBy = req.user?._id ?? null;
     await invoice.save();
+
+    // Take the invoice back out of receivables/revenue.
+    try {
+      await syncInvoiceGL(invoice, req.user?._id ?? null);
+      await invoice.save();
+    } catch (postErr: any) {
+      console.warn('Invoice GL reversal failed:', postErr.message);
+    }
 
     ok(res, null, 'Invoice deleted');
   } catch (err: any) {
@@ -1563,11 +1569,22 @@ export async function sendInvoice(req: AuthRequest, res: Response): Promise<void
       return;
     }
 
+    // Sending is when the sale is recognised. Before, a draft that was sent
+    // never reached receivables or revenue at all.
+    let postWarning = '';
+    try {
+      const live = await findLiveEntries('Invoice', invoice._id, { source: 'invoice' });
+      if (!live.length) await postInvoiceToGL(invoice, req.user?._id ?? null);
+    } catch (postErr: any) {
+      console.warn('Invoice post on send failed:', postErr.message);
+      postWarning = ` (not posted to the books: ${postErr.message})`;
+    }
+
     invoice.status = 'sent';
     invoice.updatedBy = req.user?._id ?? null;
     await invoice.save();
 
-    ok(res, invoice, 'Invoice sent');
+    ok(res, invoice, `Invoice sent${postWarning}`);
   } catch (err: any) {
     console.error('sendInvoice error:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -1815,15 +1832,15 @@ export async function createPayment(req: AuthRequest, res: Response): Promise<vo
         }
       }
       if (alloc.providerExpenseId) {
-        const exp = await ProviderExpense.findById(alloc.providerExpenseId);
-        if (exp && exp.status !== 'paid') {
-          exp.status = 'paid';
-          exp.paidAt = new Date();
-          exp.paidBy = req.user?._id ?? null;
-          if (method) exp.paymentMethod = method;
-          await exp.save();
-        }
+        await settleProviderExpenseFromPayment(alloc.providerExpenseId, payment, req.user?._id ?? null);
       }
+    }
+
+    // Keep the bank account's balance in step with money in/out through it.
+    try {
+      await applyPaymentToBank(payment);
+    } catch (bankErr: any) {
+      console.warn('Bank balance update failed:', bankErr.message);
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -1893,6 +1910,31 @@ export async function createPayment(req: AuthRequest, res: Response): Promise<vo
         payment.journalEntryId = je._id;
         await payment.save();
         console.log('✅ [createPayment] JE posted:', je._id, je.entryId);
+
+        // Client / supplier statement line (the invoice side was already
+        // there; the payment side was missing, so statements never went down).
+        try {
+          const partyAcc = direction === 'inbound' ? arAccount : apAccount;
+          if (partyAcc) {
+            await postLedgerEntry({
+              accountCode: partyAcc.accountId,
+              partyType: direction === 'inbound' ? 'client' : 'provider',
+              clientId: payment.clientId ?? null,
+              providerId: payment.providerId ?? null,
+              journalEntryId: je._id,
+              entryDate: payment.paymentDate,
+              description: `Payment ${payment.paymentNumber}`,
+              reference: payment.reference || payment.paymentNumber,
+              referenceType: 'Payment',
+              referenceId: payment._id,
+              debit: direction === 'inbound' ? 0 : payment.amount,
+              credit: direction === 'inbound' ? payment.amount : 0,
+              paymentId: payment._id,
+            });
+          }
+        } catch (ledgerErr: any) {
+          console.warn('Payment ledger entry failed:', ledgerErr.message);
+        }
 
         // ── Post to Cash Book or Bank Book ──
         console.log('🔍 [createPayment] Entering BookEntry block');
@@ -1969,6 +2011,35 @@ export async function createPayment(req: AuthRequest, res: Response): Promise<vo
   }
 }
 
+/**
+ * Mark a supplier bill paid by a Payment document. The payment's own journal
+ * entry (Dr AP / Cr Cash-Bank) settles it, so the bill only needs its
+ * Dr Expense / Cr AP entry and must not get a second settlement entry.
+ */
+async function settleProviderExpenseFromPayment(
+  expenseId: unknown,
+  payment: { method?: string; paymentDate?: Date },
+  userId: any
+): Promise<void> {
+  try {
+    const exp = await ProviderExpense.findOne({ _id: expenseId as any, isDeleted: false });
+    if (!exp) return;
+    if (exp.status !== 'paid') {
+      exp.status = 'paid';
+      exp.paidAt = payment.paymentDate ?? new Date();
+      exp.paidBy = userId ?? null;
+      // Payment has an 'adjustment' method that supplier bills don't accept.
+      if (payment.method && (EXPENSE_PAYMENT_METHODS as string[]).includes(payment.method)) {
+        exp.paymentMethod = payment.method as any;
+      }
+      await exp.save();
+    }
+    await syncProviderExpenseGL(exp, userId);
+  } catch (err: any) {
+    console.warn('Settling supplier bill from payment failed:', err.message);
+  }
+}
+
 export async function deletePayment(req: AuthRequest, res: Response): Promise<void> {
   try {
     const id = asString(req.params.paymentId);
@@ -2001,6 +2072,27 @@ export async function deletePayment(req: AuthRequest, res: Response): Promise<vo
     payment.deletedAt = new Date();
     payment.updatedBy = req.user?._id ?? null;
     await payment.save();
+
+    // Before, deleting a payment left its journal entry, cash/bank book line
+    // and bank balance in place, so cash and AR/AP stayed wrong.
+    try {
+      await unpostPayment(payment, req.user?._id ?? null);
+    } catch (postErr: any) {
+      console.warn('Payment GL reversal failed:', postErr.message);
+    }
+
+    // Supplier bills this payment had settled are unpaid again.
+    for (const alloc of payment.allocations) {
+      if (!alloc.providerExpenseId) continue;
+      const exp = await ProviderExpense.findOne({ _id: alloc.providerExpenseId, isDeleted: false });
+      if (exp && exp.status === 'paid') {
+        exp.status = 'pending';
+        exp.paidAt = null;
+        exp.paidBy = null;
+        await exp.save();
+        await syncProviderExpenseGL(exp, req.user?._id ?? null);
+      }
+    }
 
     ok(res, null, 'Payment deleted');
   } catch (err: any) {
@@ -2073,6 +2165,10 @@ export async function allocatePayment(req: AuthRequest, res: Response): Promise<
           }
           await inv.save();
         }
+      }
+      // Allocating to a supplier bill marks it paid, same as at creation.
+      if (alloc.providerExpenseId) {
+        await settleProviderExpenseFromPayment(alloc.providerExpenseId, payment, req.user?._id ?? null);
       }
     }
 
@@ -2520,6 +2616,21 @@ export async function voidBankTransaction(req: AuthRequest, res: Response): Prom
     doc.status = 'void';
     doc.updatedBy = req.user?._id ?? null;
     await doc.save();
+
+    // Voiding used to leave the money in the bank balance and the bank book.
+    try {
+      const signed = Number(doc.signedAmount) || 0;
+      await BankAccount.updateOne(
+        { _id: doc.bankAccountId },
+        { $inc: { currentBalance: round2(-signed), availableBalance: round2(-signed) } }
+      );
+      await BookEntry.updateMany(
+        { bankTransactionId: doc._id, isDeleted: false } as any,
+        { $set: { isDeleted: true } }
+      );
+    } catch (voidErr: any) {
+      console.warn('Undoing voided bank transaction failed:', voidErr.message);
+    }
 
     ok(res, doc, 'Transaction voided');
   } catch (err: any) {
@@ -3008,7 +3119,7 @@ export async function accountLedgerReport(req: AuthRequest, res: Response): Prom
     const { from, to } = req.query;
     const filter: any = {
       'lines.accountId': accountId,
-      status: 'posted',
+      status: { $in: GL_STATUSES },
       isDeleted: false,
     };
 
@@ -3209,67 +3320,68 @@ export async function postProviderExpenseToGL(req: AuthRequest, res: Response): 
       return;
     }
 
-    const apAccount = await Account.findOne({ isPayable: true, isControlAccount: true, isDeleted: false });
-    const defaultExpenseAccount = await Account.findOne({
-      type: 'expense',
-      subType: 'operating_expense',
-      isDeleted: false,
-    });
-
-    if (!apAccount || !defaultExpenseAccount) {
-      bad(res, 'Required accounts not set up (AP control + expense)');
+    // Same logic the supplier screens now use automatically: posts the bill
+    // (and its payment, if paid) and corrects anything out of date.
+    const result = await syncProviderExpenseGL(expense, req.user?._id ?? null);
+    if (!result.ok) {
+      bad(res, result.message || 'Could not post supplier bill');
       return;
     }
 
-    const existing = await JournalEntry.findOne({
+    const entries = await JournalEntry.find({
       referenceType: 'ProviderExpense',
       referenceId: expense._id,
       isDeleted: false,
-    });
-    if (existing) {
-      bad(res, `Journal entry already exists: ${existing.entryId}`, 409);
-      return;
-    }
+    }).sort({ createdAt: 1 });
 
-    const je = await postJournalEntry({
-      entryDate: expense.expenseDate,
-      description: `Provider expense: ${expense.description || expense.category}`,
-      source: 'provider_expense',
-      referenceType: 'ProviderExpense',
-      referenceId: expense._id,
-      currency: expense.currency,
-      lines: [
-        {
-          accountCode: defaultExpenseAccount.accountId,
-          debit: expense.amount,
-          providerId: expense.provider,
-        },
-        {
-          accountCode: apAccount.accountId,
-          credit: expense.amount,
-          providerId: expense.provider,
-        },
-      ],
-      createdBy: req.user?._id ?? null,
-    });
-
-    await postLedgerEntry({
-      accountCode: apAccount.accountId,
-      partyType: expense.provider ? 'provider' : 'other',
-      providerId: expense.provider || null,
-      journalEntryId: je._id,
-      entryDate: expense.expenseDate,
-      description: `Provider expense: ${expense.description || expense.category}`,
-      referenceType: 'ProviderExpense',
-      referenceId: expense._id,
-      credit: expense.amount,
-      dueDate: expense.paidAt || new Date(expense.expenseDate.getTime() + 30 * 86_400_000),
-      providerExpenseId: expense._id,
-    });
-
-    ok(res, { journalEntry: je }, 'Provider expense posted to GL', 201);
+    ok(res, { journalEntries: entries }, 'Supplier bill is up to date in the books');
   } catch (err: any) {
     console.error('postProviderExpenseToGL error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 15. MAINTENANCE (main admin) — one-off repairs for data written before the fixes
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** Rebuild Account.currentBalance from opening balances + all posted entries. */
+export async function recalculateBalances(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    if (!req.user!.isMainAdmin) {
+      bad(res, 'Only main admin can recalculate balances', 403);
+      return;
+    }
+    const result = await recalculateAccountBalances();
+    ok(res, result, `Recalculated ${result.updated} account balances`);
+  } catch (err: any) {
+    console.error('recalculateBalances error:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+}
+
+/** Post every existing supplier bill (and its payment) that isn't in the books yet. */
+export async function syncAllProviderExpenses(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    if (!req.user!.isMainAdmin) {
+      bad(res, 'Only main admin can sync supplier bills', 403);
+      return;
+    }
+    const expenses = await ProviderExpense.find({ isDeleted: false }).sort({ expenseDate: 1 });
+    let synced = 0;
+    const failures: { expenseId: string; message?: string }[] = [];
+    for (const exp of expenses) {
+      const r = await syncProviderExpenseGL(exp, req.user?._id ?? null);
+      if (r.ok) synced++;
+      else failures.push({ expenseId: String(exp._id), message: r.message });
+    }
+    ok(
+      res,
+      { total: expenses.length, synced, failures },
+      `${synced} of ${expenses.length} supplier bills are up to date in the books`
+    );
+  } catch (err: any) {
+    console.error('syncAllProviderExpenses error:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 }

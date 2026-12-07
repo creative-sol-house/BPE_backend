@@ -43,6 +43,12 @@ export interface ILeaveSchedule {
 
 export interface IProfileImage { url: string; publicId: string; }
 
+export interface IEmergencyContact {
+  name: string;
+  phoneNo: string;
+  relation?: string;
+}
+
 export interface IEmployee extends Document {
   _id: Types.ObjectId;
   user: Types.ObjectId | null;
@@ -58,9 +64,14 @@ export interface IEmployee extends Document {
   dob: Date;
   address?: string;
   profileImage?: IProfileImage | null;
+  /** Mirrors User.emergencyContact; editable by the employee. */
+  emergencyContact?: IEmergencyContact | null;
 
   standardCheckIn: string;
   standardCheckOut: string;
+
+  /** Admin-assigned daily break allowance in minutes, usable any time in slices. */
+  breakAllowanceMin: number;
 
   // ── Salary ──────────────────────────────────────────────────────────────
   salaryStructure: SalaryStructure;
@@ -258,6 +269,18 @@ const employeeSchema = new Schema<IEmployee, IEmployeeModel>(
       default: null,
     },
 
+    emergencyContact: {
+      type: new Schema<IEmergencyContact>(
+        {
+          name: { type: String, trim: true, maxlength: 100 },
+          phoneNo: { type: String, trim: true, maxlength: 30 },
+          relation: { type: String, trim: true, maxlength: 50 },
+        },
+        { _id: false }
+      ),
+      default: undefined,
+    },
+
     standardCheckIn: {
       type: String, required: true, default: '09:00', trim: true,
       match: [TIME_RE, 'standardCheckIn must be in HH:mm (24h) format'],
@@ -266,6 +289,9 @@ const employeeSchema = new Schema<IEmployee, IEmployeeModel>(
       type: String, required: true, default: '18:00', trim: true,
       match: [TIME_RE, 'standardCheckOut must be in HH:mm (24h) format'],
     },
+
+    // ── Break allowance (assigned by admin; used by attendance sessions) ──
+    breakAllowanceMin: { type: Number, default: 60, min: 0, max: 480 },
 
     // ── Salary ────────────────────────────────────────────────────────────
     salaryStructure: {

@@ -1,7 +1,8 @@
 // controller/userController.ts
 import { Response } from 'express';
-import User from '../model/user';
+import User, { normalizeModuleAccess } from '../model/user';
 import PendingUser from '../model/pendingUser';
+import { parseBreakAllowance, syncUserBreakAllowance } from '../utils/breakTiming';
 import '../model/employee';                                 // 👈 register Employee model for hooks
 import Employee, {
   SALARY_STRUCTURES,
@@ -29,6 +30,7 @@ interface ExtrasInput {
   overtimePerHourAmount?: any;
   standardCheckIn?: any;
   standardCheckOut?: any;
+  breakAllowanceMin?: any;
   leaveSchedules?: any;
 }
 
@@ -329,6 +331,15 @@ async function applyEmployeeExtras(
     }
   }
 
+  // ── Break allowance (admin-assigned minutes) → Employee + mirrored on User ──
+  const breakRes = parseBreakAllowance(input.breakAllowanceMin);
+  if (!breakRes.ok) return { ok: false, error: breakRes.error };
+  if (breakRes.changed) {
+    (employee as any).breakAllowanceMin = breakRes.minutes;
+    dirty = true;
+    await syncUserBreakAllowance(userId, breakRes.minutes);
+  }
+
   // ── Leave schedules ───────────────────────────────────────────────────
   if (input.leaveSchedules !== undefined) {
     const leaveRes = validateLeaveSchedules(input.leaveSchedules);
@@ -387,6 +398,7 @@ export async function approveUser(req: AuthRequest, res: Response): Promise<void
       overtimePerHourAmount,
       standardCheckIn,
       standardCheckOut,
+      breakAllowanceMin,
       leaveSchedules,
     } = req.body;
 
@@ -409,17 +421,15 @@ export async function approveUser(req: AuthRequest, res: Response): Promise<void
 
     // ── Cannot grant permissions the actor doesn't hold (non-admins) ──
     if (permissions && permissions.length && !req.user!.isMainAdmin) {
-      for (const p of permissions) {
-        for (const a of p.actions) {
-          if (!(await req.user!.can(p.module, a))) {
+      for (const p of normalizeModuleAccess(permissions)) {
+          if (!(await req.user!.can(p.module, 'view'))) {
             res.status(403).json({
               success: false,
-              message: `You cannot grant "${a}" on "${p.module}"`,
+              message: `You can't give access to "${p.module}" because you don't have it yourself`,
             });
             return;
           }
         }
-      }
     }
 
     // Only a main admin can approve someone AS a main admin
@@ -460,7 +470,7 @@ export async function approveUser(req: AuthRequest, res: Response): Promise<void
       address: pending.address,
       profileImage: pending.profileImage,
       department: deptRes.value ?? '',
-      permissions: permissions || [],
+      permissions: normalizeModuleAccess(permissions),
       permissionMode: permissionMode || 'override',
       status: 'active',
       isEmailVerified: true,
@@ -482,6 +492,7 @@ export async function approveUser(req: AuthRequest, res: Response): Promise<void
       overtimePerHourAmount !== undefined ||
       standardCheckIn !== undefined ||
       standardCheckOut !== undefined ||
+      breakAllowanceMin !== undefined ||
       leaveSchedules !== undefined;
 
     if (hasExtras && user.isEmployee) {
@@ -492,6 +503,7 @@ export async function approveUser(req: AuthRequest, res: Response): Promise<void
         overtimePerHourAmount,
         standardCheckIn,
         standardCheckOut,
+        breakAllowanceMin,
         leaveSchedules,
       });
 
@@ -800,6 +812,7 @@ export async function updateUser(req: AuthRequest, res: Response): Promise<void>
       // 👇 timings + leave
       standardCheckIn,
       standardCheckOut,
+      breakAllowanceMin,
       leaveSchedules,
     } = req.body;
 
@@ -857,17 +870,15 @@ export async function updateUser(req: AuthRequest, res: Response): Promise<void>
 
     // ── Can't grant permissions you don't hold (non-admins) ──
     if (permissions && permissions.length && !req.user!.isMainAdmin) {
-      for (const p of permissions) {
-        for (const a of p.actions) {
-          if (!(await req.user!.can(p.module, a))) {
+      for (const p of normalizeModuleAccess(permissions)) {
+          if (!(await req.user!.can(p.module, 'view'))) {
             res.status(403).json({
               success: false,
-              message: `You cannot grant "${a}" on "${p.module}"`,
+              message: `You can't give access to "${p.module}" because you don't have it yourself`,
             });
             return;
           }
         }
-      }
     }
 
     // ── Validate department + designation ────────────────────────────────
@@ -987,7 +998,7 @@ export async function updateUser(req: AuthRequest, res: Response): Promise<void>
     if (department !== undefined && deptRes.value !== undefined) {
       user.department = deptRes.value;
     }
-    if (permissions !== undefined) user.permissions = permissions;
+    if (permissions !== undefined) user.permissions = normalizeModuleAccess(permissions) as any;
     if (permissionMode !== undefined) user.permissionMode = permissionMode;
     if (isActive !== undefined) user.isActive = isActive;
     if (status !== undefined) user.status = status;
@@ -1005,6 +1016,7 @@ export async function updateUser(req: AuthRequest, res: Response): Promise<void>
       overtimePerHourAmount !== undefined ||
       standardCheckIn !== undefined ||
       standardCheckOut !== undefined ||
+      breakAllowanceMin !== undefined ||
       leaveSchedules !== undefined;
 
     if (hasExtras && user.isEmployee && !user.isDeleted) {
@@ -1015,6 +1027,7 @@ export async function updateUser(req: AuthRequest, res: Response): Promise<void>
         overtimePerHourAmount,
         standardCheckIn,
         standardCheckOut,
+        breakAllowanceMin,
         leaveSchedules,
       });
 
@@ -1121,6 +1134,7 @@ export async function createUser(req: AuthRequest, res: Response): Promise<void>
       // 👇 timings + leave
       standardCheckIn,
       standardCheckOut,
+      breakAllowanceMin,
       leaveSchedules,
     } = req.body;
 
@@ -1207,17 +1221,15 @@ export async function createUser(req: AuthRequest, res: Response): Promise<void>
 
     // ── 4. Can't grant permissions you don't hold (non-admins) ───────────
     if (permissions && permissions.length && !req.user!.isMainAdmin) {
-      for (const p of permissions) {
-        for (const a of p.actions) {
-          if (!(await req.user!.can(p.module, a))) {
+      for (const p of normalizeModuleAccess(permissions)) {
+          if (!(await req.user!.can(p.module, 'view'))) {
             res.status(403).json({
               success: false,
-              message: `You cannot grant "${a}" on "${p.module}"`,
+              message: `You can't give access to "${p.module}" because you don't have it yourself`,
             });
             return;
           }
         }
-      }
     }
 
     // Only a main admin can create another main admin
@@ -1244,7 +1256,7 @@ export async function createUser(req: AuthRequest, res: Response): Promise<void>
       address: address || undefined,
       profileImage: profileImage || null,
       department: deptRes.value ?? '',
-      permissions: permissions || [],
+      permissions: normalizeModuleAccess(permissions),
       permissionMode: permissionMode || 'override',
       status: 'active',
       isEmailVerified: true,
@@ -1264,6 +1276,7 @@ export async function createUser(req: AuthRequest, res: Response): Promise<void>
       overtimePerHourAmount !== undefined ||
       standardCheckIn !== undefined ||
       standardCheckOut !== undefined ||
+      breakAllowanceMin !== undefined ||
       leaveSchedules !== undefined;
 
     if (hasExtras && user.isEmployee) {
@@ -1274,6 +1287,7 @@ export async function createUser(req: AuthRequest, res: Response): Promise<void>
         overtimePerHourAmount,
         standardCheckIn,
         standardCheckOut,
+        breakAllowanceMin,
         leaveSchedules,
       });
 

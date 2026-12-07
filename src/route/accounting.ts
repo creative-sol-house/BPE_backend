@@ -425,6 +425,20 @@ accountingRouter.post(
   accountingController.postProviderExpenseToGL
 );
 
+// ── Maintenance (main admin only; checked in the controller) ──
+// Rebuild account balances from posted entries
+accountingRouter.post(
+  '/maintenance/recalculate-balances',
+  authorize('accounting', 'edit'),
+  accountingController.recalculateBalances
+);
+// Post existing supplier bills that never reached the books
+accountingRouter.post(
+  '/maintenance/sync-provider-expenses',
+  authorize('accounting', 'edit'),
+  accountingController.syncAllProviderExpenses
+);
+
 accountingRouter.get(
   '/invoices/:invoiceId/pdf',
   authorize('accounting', 'view'),

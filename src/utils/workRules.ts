@@ -1,0 +1,153 @@
+// utils/workRules.ts
+//
+// One place for the company's working-day and shift rules, used by the
+// attendance tracker, the register, leave requests and payroll.
+//
+//   • Weekly off: Sunday (ATTENDANCE_RULES.WEEKEND_DAYS).
+//   • Alternate Saturdays and every other off day come from Holiday rules
+//     (pattern 'alt_saturday' is a rolling 14-day cycle from its anchor).
+//   • Late:      arrival later than the assigned arrival time + 10 minutes.
+//   • Half day:  the day ended with less than HALF_DAY_RATIO of the shift
+//                spent in the office (e.g. leaving around half time).
+//   • Extra time: minutes before the assigned arrival (early arrival) plus
+//                minutes after the assigned leaving time (overtime). On an
+//                off day every worked minute is extra time.
+import Holiday from '../model/holiday';
+import {
+  ATTENDANCE_RULES,
+  HALF_DAY_RATIO,
+  officeClock,
+  officeDayKey,
+  shiftBounds,
+} from './attendanceHelper';
+
+export { HALF_DAY_RATIO, officeDayKey };
+export const LATE_GRACE_MIN = ATTENDANCE_RULES.GRACE_MINUTES;
+
+export type OffDay = { kind: 'weekend' | 'holiday'; name: string };
+
+export interface ShiftTimes {
+  standardCheckIn?: string | null;
+  standardCheckOut?: string | null;
+}
+
+export const officeTime = (day: Date, hhmm: string | null | undefined, fallback = '09:00') =>
+  officeClock(day, hhmm, fallback);
+
+export const shiftWindow = (day: Date, emp?: ShiftTimes | null) => shiftBounds(day, emp);
+
+/* ── Calendar ─────────────────────────────────────────────────────────── */
+
+export function isWeeklyOff(day: Date): boolean {
+  return ATTENDANCE_RULES.WEEKEND_DAYS.includes(day.getUTCDay());
+}
+
+/**
+ * Loads holiday rules once (cached) and returns a resolver for any day.
+ * Holidays win over the weekly off so the name shows up.
+ */
+export async function loadCalendar(): Promise<(day: Date) => OffDay | null> {
+  let rules: any[] = [];
+  try {
+    rules = await Holiday.activeRules();
+  } catch {
+    rules = [];
+  }
+  return (day: Date) => {
+    const h = rules.find((r) => Holiday.matchesDate(r, day));
+    if (h) return { kind: 'holiday', name: h.name || 'Holiday' };
+    if (isWeeklyOff(day)) return { kind: 'weekend', name: 'Weekly off' };
+    return null;
+  };
+}
+
+export async function offDayFor(day: Date): Promise<OffDay | null> {
+  return (await loadCalendar())(day);
+}
+
+/* ── Day evaluation ───────────────────────────────────────────────────── */
+
+export type DayStatus = 'present' | 'late' | 'half_day' | 'absent';
+
+export interface DayMetrics {
+  status: DayStatus;
+  scheduledStartAt: Date;
+  scheduledEndAt: Date;
+  shiftMin: number;
+  officeMin: number;
+  breakMin: number;
+  netWorkMin: number;
+  lateByMin: number;
+  isLate: boolean;
+  earlyArrivalMin: number;
+  overtimeMin: number;
+  extraTimeMin: number;
+  isHalfDay: boolean;
+}
+
+const mins = (ms: number) => Math.max(0, Math.round(ms / 60_000));
+
+export function evaluateDay(input: {
+  day: Date;
+  emp?: ShiftTimes | null;
+  arrival?: Date | null;
+  departure?: Date | null;
+  breakMin?: number;
+  offDay?: boolean;
+  /** Count time up to now when the day is still open. */
+  live?: boolean;
+  nowMs?: number;
+}): DayMetrics {
+  const { start, end, shiftMin } = shiftWindow(input.day, input.emp);
+  const base: DayMetrics = {
+    status: 'absent',
+    scheduledStartAt: start,
+    scheduledEndAt: end,
+    shiftMin,
+    officeMin: 0,
+    breakMin: Math.max(0, input.breakMin || 0),
+    netWorkMin: 0,
+    lateByMin: 0,
+    isLate: false,
+    earlyArrivalMin: 0,
+    overtimeMin: 0,
+    extraTimeMin: 0,
+    isHalfDay: false,
+  };
+  const arrival = input.arrival ? new Date(input.arrival) : null;
+  if (!arrival) return base;
+
+  const nowMs = input.nowMs ?? Date.now();
+  const endMs = input.departure
+    ? new Date(input.departure).getTime()
+    : input.live
+      ? nowMs
+      : null;
+
+  const officeMin = endMs ? mins(endMs - arrival.getTime()) : 0;
+  const netWorkMin = Math.max(0, officeMin - base.breakMin);
+
+  if (input.offDay) {
+    // Any work on an off day is extra time.
+    return { ...base, status: 'present', officeMin, netWorkMin, overtimeMin: netWorkMin, extraTimeMin: netWorkMin };
+  }
+
+  const lateByMin = mins(arrival.getTime() - start.getTime());
+  const isLate = arrival.getTime() > start.getTime() + LATE_GRACE_MIN * 60_000;
+  const earlyArrivalMin = mins(start.getTime() - arrival.getTime());
+  const overtimeMin = endMs ? mins(endMs - Math.max(end.getTime(), arrival.getTime())) : 0;
+  const isHalfDay = !!input.departure && officeMin < shiftMin * HALF_DAY_RATIO;
+
+  return {
+    ...base,
+    status: isHalfDay ? 'half_day' : isLate ? 'late' : 'present',
+    officeMin,
+    netWorkMin,
+    lateByMin: isLate ? lateByMin : 0,
+    isLate,
+    earlyArrivalMin,
+    overtimeMin,
+    extraTimeMin: earlyArrivalMin + overtimeMin,
+    isHalfDay,
+  };
+}

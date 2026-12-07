@@ -2,7 +2,6 @@
 import { Router } from 'express';
 import authRoutes from './authRoute';
 import userRoutes from './userRoute';
-import roleRoutes from './roleRoute';
 import uploadRoutes from './uploadRoute';
 import emprouter from './employeeRoute';
 import attendanceRoutes from './attendanceRoute';
@@ -22,13 +21,13 @@ import accountingRouter from './accounting';
 import reportRoutes from './reportRoute';
 import employeeBankAccountRoutes from './employeeBankAccountRoutes';
 import meRoute from './meRoute';
+import workLogRoutes from './workLogRoute';
 
 const router = Router();
 
 // ─── Auth & Users ──────────────────────────────────────────────────────
 router.use('/auth', authRoutes);
 router.use('/users', userRoutes);
-router.use('/roles', roleRoutes);
 router.use('/uploads', uploadRoutes);
 router.use('/me', meRoute);
 
@@ -51,6 +50,7 @@ router.use('/services', serviceRouter);
 // ─── Project Management ────────────────────────────────────────────────
 router.use('/projects', projectRouter);
 router.use('/tasks', taskRouter);
+router.use('/worklogs', workLogRoutes);
 
 // ─── Procurement / Providers ───────────────────────────────────────────
 router.use('/providers', providerRoutes);

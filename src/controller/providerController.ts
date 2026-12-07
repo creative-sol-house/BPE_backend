@@ -11,6 +11,7 @@ import ProviderExpense, {
   PAYABLE_TYPES,
 } from '../model/ProviderExpense';
 import { AuthRequest } from '../middleware/auth';
+import { syncProviderExpenseGL } from '../services/glPosting';
 
 // ══════════════════════════════════════════════════════════════════════════
 // Helpers
@@ -578,11 +579,18 @@ export async function createExpense(
 
     await doc.save();
 
+    // Record the bill (and its payment, if created as paid) in the books.
+    const gl = await syncProviderExpenseGL(doc, req.user!._id);
+
     const populated = await ProviderExpense.findById(doc._id)
       .populate('provider', 'name category status')
       .lean();
 
-    res.status(201).json({ success: true, data: populated });
+    res.status(201).json({
+      success: true,
+      data: populated,
+      ...(gl.ok ? {} : { glWarning: gl.message }),
+    });
   } catch (err: any) {
     console.error('createExpense error:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -679,9 +687,14 @@ export async function updateExpense(
       if (status === 'paid' && !doc.paidAt) {
         doc.paidAt = new Date();
         doc.paidBy = req.user!._id;
+      } else if (status !== 'paid') {
+        // Moving a bill back to pending/cancelled must drop the old payment stamp,
+        // otherwise the list keeps showing "Paid <date>" on an unpaid bill.
+        doc.paidAt = null;
+        doc.paidBy = null;
       }
     }
-    if (paidAt !== undefined) {
+    if (paidAt !== undefined && doc.status === 'paid') {
       doc.paidAt = paidAt ? new Date(paidAt) : null;
     }
     if (invoiceNo !== undefined) doc.invoiceNo = invoiceNo || undefined;
@@ -698,12 +711,20 @@ export async function updateExpense(
     }
 
     await doc.save();
+
+    // Edits to amount, date, category or paid status flow through to the books.
+    const gl = await syncProviderExpenseGL(doc, req.user!._id);
+
     const populated = await ProviderExpense.findById(doc._id)
       .populate('provider', 'name category status')
       .populate('paidBy', 'name')
       .lean();
 
-    res.json({ success: true, data: populated });
+    res.json({
+      success: true,
+      data: populated,
+      ...(gl.ok ? {} : { glWarning: gl.message }),
+    });
   } catch (err: any) {
     console.error('updateExpense error:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -740,7 +761,12 @@ export async function markExpensePaid(
     if (paymentMethod) doc.paymentMethod = paymentMethod;
 
     await doc.save();
-    res.json({ success: true, data: doc });
+    const gl = await syncProviderExpenseGL(doc, req.user!._id);
+    res.json({
+      success: true,
+      data: doc,
+      ...(gl.ok ? {} : { glWarning: gl.message }),
+    });
   } catch (err: any) {
     console.error('markExpensePaid error:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -763,6 +789,8 @@ export async function deleteExpense(
 
     doc.isDeleted = true;
     await doc.save();
+    // Take the bill (and any payment posted for it) back out of the books.
+    await syncProviderExpenseGL(doc, req.user!._id);
     res.json({ success: true, message: 'Expense deleted' });
   } catch (err: any) {
     console.error('deleteExpense error:', err);

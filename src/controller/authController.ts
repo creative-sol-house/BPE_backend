@@ -445,10 +445,14 @@ export async function login(req: AuthRequest, res: Response) {
 
     const normalized = String(identifier || '').trim().toLowerCase();
 
-    // ── 1. First check pending registrations ─────────────────────────────
-    const pending = await PendingUser.findOne({
-      $or: [{ email: normalized }, { username: normalized }],
-    }).select('+password');
+    // ── 1. Look up pending registrations and real users together ─────────
+    // Both lookups run at once to save a database round trip.
+    const [pending, user] = await Promise.all([
+      PendingUser.findOne({
+        $or: [{ email: normalized }, { username: normalized }],
+      }).select('+password'),
+      User.findByCredentials(identifier),
+    ]);
 
     if (pending) {
       if (!pending.isEmailVerified) {
@@ -467,8 +471,7 @@ export async function login(req: AuthRequest, res: Response) {
       });
     }
 
-    // ── 2. Otherwise check the real User collection ──────────────────────
-    const user = await User.findByCredentials(identifier);
+    // ── 2. Otherwise use the real User record ────────────────────────────
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -542,16 +545,19 @@ console.log('[IP CHECK]', {
     }
 
     // ── 4. Success ───────────────────────────────────────────────────────
-    user.lastLoginAt = new Date();
-    await user.save();
-
+    // Write just the timestamp. A full save() also re-syncs the Employee
+    // record, which adds several database round trips to every login.
     // ── 5. Auto-mark today's arrival (non-fatal) ─────────────────────────
-    try {
-      const { markArrival } = await import('../services/attendanceAutoService');
-      await markArrival(user);
-    } catch (attErr) {
-      console.error('login markArrival failed (non-fatal):', attErr);
-    }
+    // Runs alongside the timestamp write instead of after it.
+    user.lastLoginAt = new Date();
+    await Promise.all([
+      User.updateOne({ _id: user._id }, { $set: { lastLoginAt: user.lastLoginAt } }),
+      import('../services/attendanceAutoService')
+        .then(({ markArrival }) => markArrival(user))
+        .catch((attErr) => {
+          console.error('login markArrival failed (non-fatal):', attErr);
+        }),
+    ]);
 
     const payload = {
       userId: user._id.toString(),
@@ -607,12 +613,22 @@ export async function refreshToken(req: AuthRequest, res: Response) {
     }
 
     const payload = verifyRefreshToken(token);
-    const user = await User.findById(payload.userId);
+    const user = await User.findOne({ _id: payload.userId, isDeleted: false });
 
-    if (!user || !user.isActive || user.status !== 'active') {
+    // Same account rules as the `authenticate` middleware.
+    if (!user || !user.isActive || (user.status !== 'active' && !user.isMainAdmin)) {
       return res.status(401).json({
         success: false,
         message: 'Invalid refresh token',
+      });
+    }
+
+    // Network-restricted employees must not extend a session from elsewhere.
+    if (!isAllowedForEmployee(extractEmpId(user), getClientIp(req), extractUserId(user))) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access is only permitted from the authorized network.',
+        code: 'NETWORK_RESTRICTED',
       });
     }
 

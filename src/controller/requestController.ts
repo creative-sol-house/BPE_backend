@@ -36,8 +36,46 @@ function defaultSubject(type: RequestType): string {
     permission: 'Permission Request',
     wfh: 'Work From Home Request',
     overtime: 'Overtime Request',                 // ← NEW
+    break: 'Extra Break Request',
   };
   return map[type];
+}
+
+/** Max minutes one extra-break request can ask for. */
+export const MAX_BREAK_REQUEST_MIN = 240;
+
+/**
+ * Validate + normalise break-request fields in place.
+ * Returns an error message, or null when valid.
+ */
+function normalizeBreakData(d: any): string | null {
+  const raw = d.breakDate;
+  const iso = typeof raw === 'string' ? raw.slice(0, 10) : raw instanceof Date ? raw.toISOString().slice(0, 10) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return 'break: breakDate (YYYY-MM-DD) is required';
+  d.breakDate = new Date(iso + 'T00:00:00.000Z'); // matches the attendance day key
+
+  const re = /^([01]\d|2[0-3]):([0-5]\d)$/;
+  const from = d.breakFromTime || undefined;
+  const to = d.breakToTime || undefined;
+  if (from && !re.test(from)) return 'break: breakFromTime must be HH:mm';
+  if (to && !re.test(to)) return 'break: breakToTime must be HH:mm';
+  d.breakFromTime = from;
+  d.breakToTime = to;
+
+  let minutes = Number(d.breakMinutes);
+  if (from && to) {
+    const [fh, fm] = from.split(':').map(Number);
+    const [th, tm] = to.split(':').map(Number);
+    const span = th * 60 + tm - (fh * 60 + fm);
+    if (span <= 0) return 'break: breakToTime must be after breakFromTime';
+    if (!(minutes > 0)) minutes = span;
+  }
+  if (!(minutes > 0)) return 'break: breakMinutes must be greater than 0';
+  if (minutes > MAX_BREAK_REQUEST_MIN) {
+    return `break: you can request up to ${MAX_BREAK_REQUEST_MIN} minutes`;
+  }
+  d.breakMinutes = Math.round(minutes);
+  return null;
 }
 
 async function findEmployee(idOrCode: string) {
@@ -316,6 +354,14 @@ export async function submitRequest(req: AuthRequest, res: Response): Promise<vo
       }
     }
 
+    if (type === 'break') {
+      const err = normalizeBreakData(normalized);
+      if (err) {
+        bad(res, err);
+        return;
+      }
+    }
+
     if (type === 'attendance_correction') {
       if (!normalized.correctionDate) {
         bad(res, 'attendance_correction: correctionDate is required');
@@ -442,6 +488,14 @@ export async function editRequest(req: AuthRequest, res: Response): Promise<void
         }
       }
 
+      if (doc.type === 'break') {
+        const err = normalizeBreakData(doc.data);
+        if (err) {
+          bad(res, err);
+          return;
+        }
+      }
+
       if (doc.type === 'loan') {
         const amt = Number(doc.data.amount ?? 0);
         if (!amt || amt <= 0) {
@@ -555,6 +609,7 @@ export async function approveRequest(req: AuthRequest, res: Response): Promise<v
       approvedOvertimeRatePerHour,
       approvedOvertimeFromTime,
       approvedOvertimeToTime,
+      approvedBreakMinutes,
     } = req.body;
 
     const doc = await EmployeeRequest.findOne({
@@ -633,6 +688,24 @@ export async function approveRequest(req: AuthRequest, res: Response): Promise<v
       doc.markModified('data');
     }
 
+    // ── BREAK: approver may grant fewer/more minutes than requested ──────
+    if (doc.type === 'break') {
+      let minutes = Number(doc.data.breakMinutes ?? 0);
+      if (
+        approvedBreakMinutes !== undefined &&
+        approvedBreakMinutes !== null &&
+        approvedBreakMinutes !== ''
+      ) {
+        minutes = Number(approvedBreakMinutes);
+      }
+      if (!Number.isFinite(minutes) || minutes <= 0 || minutes > MAX_BREAK_REQUEST_MIN) {
+        bad(res, `break: approved minutes must be between 1 and ${MAX_BREAK_REQUEST_MIN}`);
+        return;
+      }
+      doc.data.approvedBreakMinutes = Math.round(minutes);
+      doc.markModified('data');
+    }
+
     const { runHandlerForApproval } = await import('../services/requestHandlers');
 
     let effects: any = null;
@@ -655,6 +728,13 @@ export async function approveRequest(req: AuthRequest, res: Response): Promise<v
     if (effects) doc.appliedEffects = effects;
 
     await doc.save();
+
+    // Approved extra break → raise that day's allowance (if the day exists
+    // already; otherwise it is picked up when the day starts).
+    if (doc.type === 'break' && doc.data.breakDate) {
+      const { default: AttendanceSession } = await import('../model/AttendanceSession');
+      await AttendanceSession.syncApprovedBreakMinutes(doc.employee, doc.data.breakDate);
+    }
 
     const decorated = await decorateRequest(doc);
 

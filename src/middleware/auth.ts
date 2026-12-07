@@ -2,6 +2,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { verifyAccessToken, JwtPayload } from '../utils/jwt';
 import User, { IUser } from '../model/user';
+import { getCachedAuthUser, setCachedAuthUser } from '../utils/authUserCache';
 
 export interface AuthRequest extends Request {
   user?: IUser;
@@ -38,10 +39,14 @@ export async function authenticate(
     // Roles have been removed from the system. Load the user plainly —
     // no `.populate('role')` (no Role model) and no `.populate('employeeId', ...)`
     // (employeeId is a plain String field on User, not a ref).
-    const user = await User.findOne({
-      _id: payload.userId,
-      isDeleted: false,
-    });
+    // Served from a 10-second cache when possible, which saves one
+    // database round trip on almost every request.
+    let raw = getCachedAuthUser(payload.userId);
+    if (!raw) {
+      raw = await User.findOne({ _id: payload.userId, isDeleted: false }).lean();
+      if (raw) setCachedAuthUser(payload.userId, raw);
+    }
+    const user = raw && !raw.isDeleted ? User.hydrate(raw) : null;
 
     if (!user) {
       res.status(401).json({ success: false, message: 'User not found' });

@@ -33,6 +33,17 @@ export interface IAttendance extends Document {
   departureAt?: Date | null;
   workedHours: number;               // computed, stored for stats
 
+  // ── Shift metrics (minutes; filled by the time tracker / auto marks) ──
+  lateByMin: number;                 // past assigned arrival + grace
+  earlyArrivalMin: number;           // came in before assigned arrival
+  overtimeMin: number;               // stayed past assigned leaving time
+  extraTimeMin: number;              // early arrival + overtime
+  breakMin: number;                  // total break taken
+  netWorkMin: number;                // office time − breaks
+
+  /** For leave rows: false when the day is unpaid (no balance / Unpaid type). */
+  isPaid: boolean;
+
   // ── Derived status ───────────────────────────────────────────────
   status: AttendanceStatus;
 
@@ -88,6 +99,15 @@ const attendanceSchema = new Schema<IAttendance, IAttendanceModel>(
     departureAt: { type: Date, default: null },
     workedHours: { type: Number, default: 0, min: 0 },
 
+    lateByMin: { type: Number, default: 0, min: 0 },
+    earlyArrivalMin: { type: Number, default: 0, min: 0 },
+    overtimeMin: { type: Number, default: 0, min: 0 },
+    extraTimeMin: { type: Number, default: 0, min: 0 },
+    breakMin: { type: Number, default: 0, min: 0 },
+    netWorkMin: { type: Number, default: 0, min: 0 },
+
+    isPaid: { type: Boolean, default: true },
+
     status: {
       type: String,
       enum: ATTENDANCE_STATUSES,
@@ -122,6 +142,7 @@ const attendanceSchema = new Schema<IAttendance, IAttendanceModel>(
 attendanceSchema.index({ employee: 1, date: 1 }, { unique: true });
 attendanceSchema.index({ date: 1, status: 1, isDeleted: 1 });
 attendanceSchema.index({ department: 1, date: 1 });
+attendanceSchema.index({ user: 1, date: 1 }); // login/logout marks and My Attendance
 
 attendanceSchema.statics.normalizeDate = function (d: Date | string): Date {
   const date = new Date(d);

@@ -11,7 +11,8 @@ import Employee, {
   type ILeaveSchedule,
   type SalaryStructure,
 } from '../model/employee';
-import User from '../model/user';
+import User, { normalizeModuleAccess } from '../model/user';
+import { parseBreakAllowance, syncUserBreakAllowance } from '../utils/breakTiming';
 import { AuthRequest } from '../middleware/auth';
 import { DEPARTMENTS, Department, DESIGNATION_MAX_LENGTH } from '../model/constants';
 
@@ -337,6 +338,26 @@ function expandAndMerge(
 // CREATE EMPLOYEE
 //   POST /api/employees
 // ═════════════════════════════════════════════════════════════════════════
+/** undefined → no change; null/empty → clear; object → validated contact. */
+export function parseEmergencyContact(input: any):
+  | { ok: true; changed: boolean; value?: { name: string; phoneNo: string; relation?: string } | null }
+  | { ok: false; message: string } {
+  if (input === undefined) return { ok: true, changed: false };
+  if (input === null || input === '') return { ok: true, changed: true, value: null };
+  if (typeof input !== 'object') return { ok: false, message: 'emergencyContact must be an object' };
+  const name = String(input.name ?? '').trim();
+  const phoneNo = String(input.phoneNo ?? '').trim();
+  const relation = String(input.relation ?? '').trim();
+  if (!name && !phoneNo && !relation) return { ok: true, changed: true, value: null };
+  if (!name || !phoneNo) {
+    return { ok: false, message: 'Emergency contact needs both a name and a phone number' };
+  }
+  if (name.length > 100 || phoneNo.length > 30 || relation.length > 50) {
+    return { ok: false, message: 'Emergency contact fields are too long' };
+  }
+  return { ok: true, changed: true, value: { name, phoneNo, ...(relation ? { relation } : {}) } };
+}
+
 export async function createEmployee(req: AuthRequest, res: Response): Promise<void> {
   try {
     const {
@@ -356,6 +377,7 @@ export async function createEmployee(req: AuthRequest, res: Response): Promise<v
       // ─── standard timings ───
       standardCheckIn,
       standardCheckOut,
+      breakAllowanceMin,
       // ─── salary ───
       salaryStructure,
       basicSalary,
@@ -414,6 +436,11 @@ export async function createEmployee(req: AuthRequest, res: Response): Promise<v
     const timingError = validateTimings(standardCheckIn, standardCheckOut);
     if (timingError) {
       res.status(400).json({ success: false, message: timingError });
+      return;
+    }
+    const breakRes = parseBreakAllowance(breakAllowanceMin);
+    if (!breakRes.ok) {
+      res.status(400).json({ success: false, message: breakRes.error });
       return;
     }
 
@@ -499,15 +526,13 @@ export async function createEmployee(req: AuthRequest, res: Response): Promise<v
       }
 
       if (permissions && permissions.length && !req.user!.isMainAdmin) {
-        for (const p of permissions) {
-          for (const a of p.actions) {
-            if (!(await req.user!.can(p.module, a))) {
-              res.status(403).json({
-                success: false,
-                message: `You cannot grant "${a}" on "${p.module}"`,
-              });
-              return;
-            }
+        for (const p of normalizeModuleAccess(permissions)) {
+          if (!(await req.user!.can(p.module, 'view'))) {
+            res.status(403).json({
+              success: false,
+              message: `You can't give access to "${p.module}" because you don't have it yourself`,
+            });
+            return;
           }
         }
       }
@@ -526,7 +551,7 @@ export async function createEmployee(req: AuthRequest, res: Response): Promise<v
         address: address || undefined,
         profileImage: profileImage || null,
         department: deptRes.value ?? '',
-        permissions: permissions || [],
+        permissions: normalizeModuleAccess(permissions),
         permissionMode: permissionMode || 'override',
         status: 'active',
         isEmailVerified: true,
@@ -552,6 +577,10 @@ export async function createEmployee(req: AuthRequest, res: Response): Promise<v
       if (employee) {
         if (standardCheckIn !== undefined) employee.standardCheckIn = standardCheckIn;
         if (standardCheckOut !== undefined) employee.standardCheckOut = standardCheckOut;
+        if (breakRes.changed) {
+          employee.breakAllowanceMin = breakRes.minutes;
+          await syncUserBreakAllowance(user._id, breakRes.minutes);
+        }
 
         // ── Salary fields ────────────────────────────────────────────
         if (parsedSalary.salaryStructure !== undefined)
@@ -596,6 +625,7 @@ export async function createEmployee(req: AuthRequest, res: Response): Promise<v
 
       standardCheckIn: standardCheckIn || '09:00',
       standardCheckOut: standardCheckOut || '18:00',
+      breakAllowanceMin: breakRes.changed ? breakRes.minutes : 60,
 
       // ── Salary ────────────────────────────────────────────────────
       salaryStructure: parsedSalary.salaryStructure ?? 'fixed',
@@ -843,6 +873,7 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
       name,
       phoneNo,
       address,
+      emergencyContact,
       email,
       gender,
       dob,
@@ -861,9 +892,10 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
       pieceRateSalary,
       overtimePerHourAmount,
 
-      // ONLY these two are editable for timings
+      // timings (+ admin-assigned break window)
       standardCheckIn,
       standardCheckOut,
+      breakAllowanceMin,
       refreshTotalWorkingHours,
 
       // leave schedule RANGES (full replace)
@@ -977,6 +1009,11 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
         address: employee.address,
         profileImage: employee.profileImage ?? null,
         department: employee.department || '',
+        // keep User and Employee break allowance identical
+        breakAllowanceMin: (() => {
+          const b = parseBreakAllowance(breakAllowanceMin);
+          return b.ok && b.changed ? b.minutes : employee.breakAllowanceMin ?? 60;
+        })(),
         permissions: [],
         permissionMode: 'override',
         status: 'active',
@@ -1112,6 +1149,11 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
       res.status(400).json({ success: false, message: timingError });
       return;
     }
+    const breakRes = parseBreakAllowance(breakAllowanceMin);
+    if (!breakRes.ok) {
+      res.status(400).json({ success: false, message: breakRes.error });
+      return;
+    }
 
     // ── Salary validation ────────────────────────────────────────────────
     const salaryRes = validateSalaryInput(
@@ -1198,6 +1240,15 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
     if (name !== undefined) employee.name = name;
     if (phoneNo !== undefined) employee.phoneNo = phoneNo;
     if (address !== undefined) employee.address = address;
+    const emergencyRes = parseEmergencyContact(emergencyContact);
+    if (!emergencyRes.ok) {
+      res.status(400).json({ success: false, message: emergencyRes.message });
+      return;
+    }
+    if (emergencyRes.changed) {
+      employee.emergencyContact = emergencyRes.value as any;
+      employee.markModified('emergencyContact');
+    }
     if (email !== undefined) employee.email = email || undefined;
     if (gender !== undefined) employee.gender = gender;
     if (dob !== undefined) employee.dob = dob;
@@ -1223,6 +1274,9 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
 
     if (standardCheckIn !== undefined) employee.standardCheckIn = standardCheckIn;
     if (standardCheckOut !== undefined) employee.standardCheckOut = standardCheckOut;
+    if (breakRes.changed) {
+      employee.breakAllowanceMin = breakRes.minutes;
+    }
 
     if (parsedSchedules !== undefined) {
       employee.leaveSchedules = parsedSchedules as ILeaveSchedule[];
@@ -1259,6 +1313,7 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
       if (name !== undefined) mirrored.name = name;
       if (phoneNo !== undefined) mirrored.phoneNo = phoneNo;
       if (address !== undefined) mirrored.address = address;
+      if (emergencyRes.changed) mirrored.emergencyContact = emergencyRes.value ?? undefined;
       if (email !== undefined) mirrored.email = email || undefined;
       if (gender !== undefined) mirrored.gender = gender;
       if (dob !== undefined) mirrored.dob = dob;
@@ -1270,6 +1325,9 @@ export async function updateEmployee(req: AuthRequest, res: Response): Promise<v
         mirrored.department = deptRes.value;
       }
       if (profileImage !== undefined) mirrored.profileImage = profileImage;
+      if (breakRes.changed) {
+        mirrored.breakAllowanceMin = breakRes.minutes;
+      }
 
       if (Object.keys(mirrored).length) {
         Object.assign(linkedUser, mirrored);

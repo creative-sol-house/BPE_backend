@@ -22,14 +22,30 @@ export const authLimiter = rateLimit({
 });
 
 /**
+ * Login: only failed attempts count, so a whole office behind one IP
+ * can sign in while password guessing is still capped.
+ */
+export const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many failed attempts. Please try again in 15 minutes.',
+  },
+});
+
+/**
  * Looser limiter for endpoints that get hit repeatedly during normal use:
  * refresh, me, logout.
  *
- * 60 requests per 15 minutes per IP.
+ * 600 requests per 15 minutes per IP (shared by everyone in one office).
  */
 export const authReadLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 60,
+  max: 600,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
