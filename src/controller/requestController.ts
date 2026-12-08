@@ -167,6 +167,41 @@ async function decorateRequest(doc: any): Promise<any> {
 // ══════════════════════════════════════════════════════════════════════════
 // SUBMIT  — POST /api/requests
 // ══════════════════════════════════════════════════════════════════════════
+/**
+ * Approve a request that HR / an admin raised for an employee, using the
+ * values as submitted (same effects as approving it from the list).
+ */
+async function approveOnBehalf(doc: any, req: AuthRequest): Promise<void> {
+  if (doc.type === 'overtime') {
+    const hours = Number(doc.data.overtimeHours ?? 0);
+    const rate = Number(doc.data.overtimeRatePerHour ?? 0);
+    doc.data.approvedOvertimeHours = +hours.toFixed(2);
+    doc.data.approvedOvertimeRatePerHour = +rate.toFixed(2);
+    doc.data.approvedOvertimeAmount = +(hours * rate).toFixed(2);
+    doc.markModified('data');
+  }
+  if (doc.type === 'break') {
+    doc.data.approvedBreakMinutes = Math.round(Number(doc.data.breakMinutes ?? 0));
+    doc.markModified('data');
+  }
+
+  const { runHandlerForApproval } = await import('../services/requestHandlers');
+  const effects = await runHandlerForApproval(doc);
+
+  doc.status = 'approved';
+  doc.decidedBy = req.user!._id;
+  doc.decidedByName = req.user!.name ?? '';
+  doc.decidedAt = new Date();
+  doc.decisionNote = 'Raised and approved by HR / admin';
+  if (effects) doc.appliedEffects = effects;
+  await doc.save();
+
+  if (doc.type === 'break' && doc.data.breakDate) {
+    const { default: AttendanceSession } = await import('../model/AttendanceSession');
+    await AttendanceSession.syncApprovedBreakMinutes(doc.employee, doc.data.breakDate);
+  }
+}
+
 export async function submitRequest(req: AuthRequest, res: Response): Promise<void> {
   try {
     const { type, subject, data, forEmployeeId } = req.body;
@@ -402,6 +437,31 @@ export async function submitRequest(req: AuthRequest, res: Response): Promise<vo
     });
 
     await doc.save();
+
+    // HR / admin raising a request for an employee: approved straight away.
+    if (source === 'on_behalf') {
+      try {
+        await approveOnBehalf(doc, req);
+      } catch (e: any) {
+        console.error('submitRequest: auto-approve failed', e);
+        const decoratedPending = await decorateRequest(doc);
+        res.status(201).json({
+          success: true,
+          message: `Request created, but it could not be approved automatically: ${e.message}. Approve it from the list.`,
+          warning: e.message,
+          data: decoratedPending,
+        });
+        return;
+      }
+      const decoratedApproved = await decorateRequest(doc);
+      res.status(201).json({
+        success: true,
+        message: 'Request created and approved',
+        warning,
+        data: decoratedApproved,
+      });
+      return;
+    }
 
     const decorated = await decorateRequest(doc);
 

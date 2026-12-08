@@ -33,6 +33,7 @@ router.post  ('/me/end',          ctrl.endMyDay);
 router.get   ('/register',                    getAttendanceRegister);
 router.get   ('/stats',                       ctrl.getDayStats);
 router.get   ('/employee/:employeeId/monthly', ctrl.getEmployeeMonthly);
+router.post  ('/breaks',                      ctrl.addManualBreak);
 
 // List & Dynamic routes
 router.get   ('/',                            ctrl.listSessions);
@@ -42,5 +43,6 @@ router.get   ('/:id',                         ctrl.getSession);
 router.post  ('/:id/force-end',               ctrl.forceEndSession);
 router.post  ('/:id/reset',                   ctrl.resetSession);
 router.post  ('/:id/adjust-break',            ctrl.adjustBreak);
+router.delete('/:id/breaks/:breakIndex',      ctrl.removeBreak);
 
 export default router;

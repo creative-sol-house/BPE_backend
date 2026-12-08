@@ -6,6 +6,7 @@ import {
 } from '../model/EmployeeRequest';
 import Employee from '../model/employee';
 import { computeWorkingDays, toMidnightUTC } from './requestHelpers';
+import { syncAttendanceDay } from './attendanceDaySync';
 
 // ══════════════════════════════════════════════════════════════════════════
 // ATTENDANCE UPSERT HELPER
@@ -145,17 +146,33 @@ async function applyLeaveEffects(
 
   for (const d of workingDates) {
     const paid = paidByDate.get(d.toISOString().slice(0, 10)) ?? false;
-    const res = await upsertAttendanceDay(employee, d, {
-      status: 'leave',
-      isPaid: paid,
-      arrivalAt: null,
-      departureAt: null,
-      workedHours: 0,
-      source: 'auto',
-      notes: `${paid ? '' : 'Unpaid '}Leave: ${req.data.leaveType}${
-        isHalfDay ? ` (half-day ${halfDay})` : ''
-      }`,
-    });
+    const notes = `${paid ? '' : 'Unpaid '}Leave: ${req.data.leaveType}${
+      isHalfDay ? ` (${halfDay === 'first' ? 'first' : 'second'} half)` : ''
+    }`;
+    // Half-day leave keeps the worked half (login times stay); a full day
+    // of leave clears them.
+    const res = await upsertAttendanceDay(
+      employee,
+      d,
+      isHalfDay
+        ? { status: 'leave', isPaid: paid, halfDayLeave: halfDay, source: 'auto', notes }
+        : {
+            status: 'leave',
+            isPaid: paid,
+            halfDayLeave: null,
+            arrivalAt: null,
+            departureAt: null,
+            departureIsDefault: false,
+            workedHours: 0,
+            source: 'auto',
+            notes,
+          }
+    );
+    if (isHalfDay) {
+      await syncAttendanceDay(employee._id, toMidnightUTC(d)).catch((e) =>
+        console.error('half-day leave sync failed (non-fatal):', e)
+      );
+    }
     if (res === 'created') created++;
     else if (res === 'updated') updated++;
     else skipped++;

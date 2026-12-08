@@ -7,6 +7,7 @@ import AttendanceSession, {
   breakLimitOf,
   liveBreakTotal,
   isSlotExcused,
+  atTimeOnDate,
 } from '../model/AttendanceSession';
 import Employee from '../model/employee';
 import { AuthRequest } from '../middleware/auth';
@@ -683,6 +684,57 @@ export async function adjustBreak(req: AuthRequest, res: Response): Promise<void
     await rec.save();
 
     res.json({ success: true, message: 'Break total adjusted', data: rec });
+  } catch (err: any) {
+    fail(res, err);
+  }
+}
+/* ══════════════════════════════════════════════════════════════
+   ADMIN: add / remove a break by hand
+   POST   /attendance-session/breaks   { employeeId, date: 'YYYY-MM-DD', start: 'HH:mm', end: 'HH:mm', note? }
+   DELETE /attendance-session/:id/breaks/:breakIndex
+   Times are office wall-clock times on that day.
+   ══════════════════════════════════════════════════════════════ */
+
+const HHMM_RX = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export async function addManualBreak(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    await requireAdmin(req);
+    const { employeeId, date, start, end } = req.body ?? {};
+    if (!employeeId) return void res.status(400).json({ success: false, message: 'Choose an employee' });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date ?? ''))) {
+      return void res.status(400).json({ success: false, message: 'date must be YYYY-MM-DD' });
+    }
+    if (!HHMM_RX.test(String(start ?? '')) || !HHMM_RX.test(String(end ?? ''))) {
+      return void res.status(400).json({ success: false, message: 'Start and end must be HH:mm' });
+    }
+    const day = new Date(String(date) + 'T00:00:00.000Z');
+    const startAt = atTimeOnDate(day, String(start));
+    const endAt = atTimeOnDate(day, String(end));
+    if (endAt > new Date()) {
+      return void res.status(400).json({ success: false, message: 'A break cannot end in the future' });
+    }
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : undefined;
+
+    const updated = await AttendanceSession.addManualBreak({
+      employeeId: String(employeeId),
+      date: day,
+      start: startAt,
+      end: endAt,
+      admin: req.user!._id,
+      note,
+    });
+    res.status(201).json({ success: true, message: 'Break added', data: updated });
+  } catch (err: any) {
+    fail(res, err);
+  }
+}
+
+export async function removeBreak(req: AuthRequest, res: Response): Promise<void> {
+  try {
+    await requireAdmin(req);
+    const updated = await AttendanceSession.removeBreak(String(req.params.id), Number(req.params.breakIndex));
+    res.json({ success: true, message: 'Break removed', data: updated });
   } catch (err: any) {
     fail(res, err);
   }

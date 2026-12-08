@@ -46,6 +46,8 @@ export interface IBreakInterval {
   adjustmentNote?: string | null;
   /** Reserved for the future Requests module. */
   adjustmentRequested?: boolean;
+  /** Set when an admin entered this break by hand. */
+  addedBy?: Types.ObjectId | null;
 }
 
 export interface ICheckIn {
@@ -76,6 +78,8 @@ export interface IAttendanceSession extends Document {
 
   startAt: Date | null;
   endAt: Date | null;
+  /** The day was left open and closed at the assigned leaving time. */
+  autoClosed: boolean;
   isActive: boolean;
 
   isWorkingDay: boolean;
@@ -140,6 +144,17 @@ export interface IAttendanceSessionModel extends Model<IAttendanceSession> {
     userId: Types.ObjectId | string,
     monthStart: Date
   ): Promise<SessionMonthlySummary>;
+  /** Admin-only: enter a break by hand (creates the day's session if needed). */
+  addManualBreak(input: {
+    employeeId: Types.ObjectId | string;
+    date: Date;
+    start: Date;
+    end: Date;
+    admin: Types.ObjectId;
+    note?: string;
+  }): Promise<IAttendanceSession>;
+  /** Admin-only: remove a break. */
+  removeBreak(sessionId: Types.ObjectId | string, breakIndex: number): Promise<IAttendanceSession>;
   /** Admin-only: override a specific break's durationMin. */
   adjustBreak(
     userId: Types.ObjectId | string,
@@ -297,7 +312,7 @@ async function syncDay(
 }
 
 /** Recompute break totals, extra break and net worked time. */
-function recomputeBreakTotals(session: IAttendanceSession): void {
+export function recomputeBreakTotals(session: IAttendanceSession): void {
   const total = session.breaks.reduce(
     (sum, b) => sum + (b.end ? Math.max(0, b.durationMin || 0) : 0),
     0
@@ -332,6 +347,7 @@ const BreakIntervalSchema = new Schema<IBreakInterval>(
     adjustedAt: { type: Date, default: null },
     adjustmentNote: { type: String, default: null, maxlength: 500 },
     adjustmentRequested: { type: Boolean, default: false },
+    addedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
   },
   { _id: false }
 );
@@ -375,6 +391,7 @@ const AttendanceSessionSchema = new Schema<
 
     startAt: { type: Date, default: null },
     endAt: { type: Date, default: null },
+    autoClosed: { type: Boolean, default: false },
     isActive: { type: Boolean, default: false },
     isWorkingDay: { type: Boolean, default: true },
 
@@ -432,6 +449,7 @@ AttendanceSessionSchema.statics.backfillMissedSlots = async function (
   if (!session) return null;
   if (!session.isWorkingDay) return session;
   if (!session.scheduledStartAt) return session;
+  if (!session.startAt) return session; // day not started (e.g. admin-entered break only)
 
   const intervalMs =
     (session.scheduleIntervalMin || SLOT_INTERVAL_MIN) * 60_000;
@@ -522,6 +540,14 @@ AttendanceSessionSchema.statics.startDay = async function (
   const emp = await Employee.findOne({ user: userId, isDeleted: false });
   if (!emp) {
     throw Object.assign(new Error('No employee record linked'), { status: 404 });
+  }
+
+  // Earlier days left open are closed at the assigned leaving time.
+  try {
+    const { closeForgottenDays } = await import('../services/attendanceDaySync');
+    await closeForgottenDays(emp._id);
+  } catch (err) {
+    console.error('closeForgottenDays failed (non-fatal):', err);
   }
 
   // Slots are anchored to the employee's assigned arrival time — never to
@@ -842,6 +868,102 @@ AttendanceSessionSchema.statics.endDay = async function (
 /* ══════════════════════════════════════════════════════════════
    STATIC: adjustBreak  (admin override)
    ══════════════════════════════════════════════════════════════ */
+
+AttendanceSessionSchema.statics.addManualBreak = async function (input: {
+  employeeId: Types.ObjectId | string;
+  date: Date;
+  start: Date;
+  end: Date;
+  admin: Types.ObjectId;
+  note?: string;
+}): Promise<IAttendanceSession> {
+  const day = normalizeDate(input.date);
+  const start = new Date(input.start);
+  const end = new Date(input.end);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+    throw Object.assign(new Error('Break end must be after its start'), { status: 400 });
+  }
+  if (end.getTime() - start.getTime() > 12 * 60 * 60_000) {
+    throw Object.assign(new Error('A break cannot be longer than 12 hours'), { status: 400 });
+  }
+
+  const emp = await Employee.findOne({ _id: input.employeeId, isDeleted: false });
+  if (!emp) throw Object.assign(new Error('Employee not found'), { status: 404 });
+  if (!emp.user) {
+    throw Object.assign(new Error('This employee has no login account, so breaks cannot be tracked'), { status: 400 });
+  }
+
+  let session = await this.findOne({ employee: emp._id, date: day, isDeleted: false });
+  if (!session) {
+    session = new this({
+      employee: emp._id,
+      user: emp.user,
+      employeeId: emp.employeeId,
+      employeeName: emp.name,
+      department: emp.department ?? '',
+      date: day,
+      scheduledStartAt: atTimeOnDate(day, resolveShiftStart(emp)),
+      scheduleIntervalMin: SLOT_INTERVAL_MIN,
+      breakLimitMin: resolveAllowance(emp),
+      extraAllowanceMin: await approvedBreakMinutesFor(emp._id, day),
+      startAt: null,
+      isActive: false,
+      checkIns: [],
+      breaks: [],
+    });
+  }
+
+  const overlaps = session.breaks.some((b) => {
+    const bs = new Date(b.start).getTime();
+    const be = b.end ? new Date(b.end).getTime() : Date.now();
+    return start.getTime() < be && end.getTime() > bs;
+  });
+  if (overlaps) {
+    throw Object.assign(new Error('This break overlaps another break on that day'), { status: 400 });
+  }
+
+  const b: IBreakInterval = {
+    start,
+    end,
+    durationMin: Math.round((end.getTime() - start.getTime()) / 60_000),
+    overLimit: false,
+    adjustedBy: null,
+    adjustedAt: null,
+    adjustmentNote: input.note?.trim() || 'Added by admin',
+    adjustmentRequested: false,
+    addedBy: input.admin,
+  };
+  session.breaks.push(b as any);
+  session.breaks.sort((x, y) => new Date(x.start).getTime() - new Date(y.start).getTime());
+  const added = session.breaks.find((x) => new Date(x.start).getTime() === start.getTime())!;
+  added.overLimit =
+    session.breaks.reduce((sum, x) => sum + (x.end ? Math.max(0, x.durationMin || 0) : 0), 0) > breakLimitOf(session);
+  session.markModified('breaks');
+  recomputeBreakTotals(session);
+  await session.save();
+  await syncDay(session);
+  return (await this.findById(session._id)) ?? session;
+};
+
+AttendanceSessionSchema.statics.removeBreak = async function (
+  sessionId: Types.ObjectId | string,
+  breakIndex: number
+): Promise<IAttendanceSession> {
+  const session = await this.findOne({ _id: sessionId, isDeleted: false });
+  if (!session) throw Object.assign(new Error('Session not found'), { status: 404 });
+  if (!Number.isInteger(breakIndex) || breakIndex < 0 || breakIndex >= session.breaks.length) {
+    throw Object.assign(new Error('Break index out of range'), { status: 400 });
+  }
+  if (!session.breaks[breakIndex].end) {
+    throw Object.assign(new Error('That break is still running'), { status: 400 });
+  }
+  session.breaks.splice(breakIndex, 1);
+  session.markModified('breaks');
+  recomputeBreakTotals(session);
+  await session.save();
+  await syncDay(session);
+  return (await this.findById(session._id)) ?? session;
+};
 
 AttendanceSessionSchema.statics.adjustBreak = async function (
   userId: Types.ObjectId | string,

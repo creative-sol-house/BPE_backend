@@ -97,8 +97,17 @@ export function evaluateDay(input: {
   /** Count time up to now when the day is still open. */
   live?: boolean;
   nowMs?: number;
+  /** Approved half-day leave: that half is not expected at work. */
+  halfDayLeave?: 'first' | 'second' | null;
 }): DayMetrics {
-  const { start, end, shiftMin } = shiftWindow(input.day, input.emp);
+  const full = shiftWindow(input.day, input.emp);
+  let { start, end, shiftMin } = full;
+  if (input.halfDayLeave) {
+    const mid = new Date(Math.round((start.getTime() + end.getTime()) / 2));
+    if (input.halfDayLeave === 'first') start = mid;
+    else end = mid;
+    shiftMin = Math.max(0, Math.round((end.getTime() - start.getTime()) / 60_000));
+  }
   const base: DayMetrics = {
     status: 'absent',
     scheduledStartAt: start,
@@ -136,7 +145,8 @@ export function evaluateDay(input: {
   const isLate = arrival.getTime() > start.getTime() + LATE_GRACE_MIN * 60_000;
   const earlyArrivalMin = mins(start.getTime() - arrival.getTime());
   const overtimeMin = endMs ? mins(endMs - Math.max(end.getTime(), arrival.getTime())) : 0;
-  const isHalfDay = !!input.departure && officeMin < shiftMin * HALF_DAY_RATIO;
+  // A half-day leave already covers the other half: no half-day penalty.
+  const isHalfDay = !input.halfDayLeave && !!input.departure && officeMin < shiftMin * HALF_DAY_RATIO;
 
   return {
     ...base,

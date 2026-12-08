@@ -5,7 +5,7 @@
 // daily Attendance rows (manual marks, leave, WFH) and holidays.
 //
 // GET /api/attendance-session/register?from=YYYY-MM-DD&to=YYYY-MM-DD
-//     &search=&department=
+//     &search=&department=&employee=<EMP code or id>
 import { Response } from 'express';
 import AttendanceSession, {
   breakLimitOf,
@@ -17,6 +17,8 @@ import Attendance from '../model/attendance';
 import Employee from '../model/employee';
 import { AuthRequest } from '../middleware/auth';
 import { evaluateDay, loadCalendar, LATE_GRACE_MIN, HALF_DAY_RATIO } from '../utils/workRules';
+import { defaultDepartureFor } from '../services/attendanceDaySync';
+import { Types } from 'mongoose';
 
 export type RegisterStatus =
   | 'present'
@@ -65,12 +67,20 @@ export async function getAttendanceRegister(req: AuthRequest, res: Response): Pr
 
     const empFilter: any = { isDeleted: false };
     if (req.query.department) empFilter.department = String(req.query.department);
+    const one = String(req.query.employee ?? '').trim();
+    if (one) {
+      if (Types.ObjectId.isValid(one)) empFilter._id = one;
+      else empFilter.employeeId = one;
+    }
     const search = String(req.query.search ?? '').trim();
     if (search) {
       const rx = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' };
       empFilter.$or = [{ name: rx }, { employeeId: rx }];
     }
-    res.json({ success: true, ...(await buildRegister(range.from, range.to, range.dayCount, empFilter, today)) });
+    res.json({
+      success: true,
+      ...(await buildRegister(range.from, range.to, range.dayCount, empFilter, today, { includeInactive: !!one })),
+    });
   } catch (err: any) {
     console.error('getAttendanceRegister error:', err);
     res.status(500).json({ success: false, message: err?.message ?? 'Server error' });
@@ -108,21 +118,16 @@ async function buildRegister(
   opts: { includeInactive?: boolean } = {}
 ) {
   {
-    const [employees, sessions, rows, calendar] = await Promise.all([
-      Employee.find(empFilter)
-        .select('name employeeId department designation user dateOfJoining standardCheckIn standardCheckOut employmentStatus breakAllowanceMin profileImage')
-        .sort({ name: 1 })
-        .lean(),
-      AttendanceSession.find({
-        date: { $gte: from, $lte: to },
-        isDeleted: false,
-        ...(empFilter.user ? { user: empFilter.user } : {}),
-      }).lean(),
-      Attendance.find({
-        date: { $gte: from, $lte: to },
-        isDeleted: false,
-        ...(empFilter.user ? { user: empFilter.user } : {}),
-      }).lean(),
+    const narrow = !!(empFilter.user || empFilter._id || empFilter.employeeId);
+    const employees = await Employee.find(empFilter)
+      .select('name employeeId department designation user dateOfJoining standardCheckIn standardCheckOut employmentStatus breakAllowanceMin profileImage')
+      .sort({ name: 1 })
+      .lean();
+    // One person (or self view): only fetch their rows.
+    const who = narrow ? { employee: { $in: employees.map((e: any) => e._id) } } : {};
+    const [sessions, rows, calendar] = await Promise.all([
+      AttendanceSession.find({ date: { $gte: from, $lte: to }, isDeleted: false, ...who }).lean(),
+      Attendance.find({ date: { $gte: from, $lte: to }, isDeleted: false, ...who }).lean(),
       loadCalendar(),
     ]);
 
@@ -162,8 +167,17 @@ async function buildRegister(
         const startAt = s?.startAt ? new Date(s.startAt) : null;
         const arrival: Date | null =
           loginAt && startAt ? (loginAt < startAt ? loginAt : startAt) : loginAt ?? startAt;
-        const departure: Date | null = s?.endAt ? new Date(s.endAt) : r?.departureAt ? new Date(r.departureAt) : null;
-        const active = !!s && s.isActive && !s.endAt;
+        let departure: Date | null = s?.endAt ? new Date(s.endAt) : r?.departureAt ? new Date(r.departureAt) : null;
+        let departureIsDefault = !!departure && (s?.endAt ? !!s.autoClosed : !!r?.departureIsDefault);
+        // Only today can still be running; an earlier day left open shows the
+        // assigned leaving time as a default (display only, nothing is saved).
+        const active = isToday && !!s && s.isActive && !s.endAt;
+        if (!departure && arrival && day.getTime() < today.getTime()) {
+          departure = defaultDepartureFor(day, emp, arrival);
+          departureIsDefault = true;
+        }
+        const halfDayLeave: 'first' | 'second' | null =
+          r?.status === 'leave' && r?.halfDayLeave ? r.halfDayLeave : null;
 
         const breakMin = s ? liveBreakTotal(s, nowMs) : r?.breakMin ?? 0;
         const m = evaluateDay({
@@ -173,8 +187,9 @@ async function buildRegister(
           departure,
           breakMin,
           offDay: !!offDay,
-          live: isToday && active,
+          live: active,
           nowMs,
+          halfDayLeave,
         });
         const officeMin = m.officeMin;
         const netWorkMin = m.netWorkMin;
@@ -186,6 +201,7 @@ async function buildRegister(
         let status: RegisterStatus;
         if (r && r.source === 'manual') status = r.status;
         else if (r && ['leave', 'wfh'].includes(r.status)) status = r.status;
+        else if (halfDayLeave) status = 'leave';
         else if (holiday) status = 'holiday';
         else if (weekend) status = 'weekend';
         else if (arrival) status = m.status === 'absent' ? 'present' : m.status;
@@ -210,6 +226,8 @@ async function buildRegister(
           scheduledStartAt: scheduled,
           arrivalAt: arrival,
           departureAt: departure,
+          departureIsDefault,
+          halfDayLeave,
           scheduledEndAt: m.scheduledEndAt,
           lateByMin: m.lateByMin,
           earlyArrivalMin: m.earlyArrivalMin,
@@ -220,11 +238,21 @@ async function buildRegister(
           officeMin,
           breakMin,
           allowanceMin,
+          baseAllowanceMin: s ? breakLimitOf({ breakLimitMin: s.breakLimitMin, extraAllowanceMin: 0 }) : allowanceMin,
+          approvedExtraMin: s ? Math.max(0, s.extraAllowanceMin || 0) : 0,
           extraBreakMin,
           netWorkMin,
           checkIns: s?.checkInCount ?? 0,
           missedSessions: s?.missedCount ?? 0,
           breakCount: s?.breaks?.length ?? 0,
+          breaks: (s?.breaks ?? []).map((b: any, index: number) => ({
+            index,
+            start: b.start,
+            end: b.end ?? null,
+            durationMin: b.end ? b.durationMin || 0 : Math.max(0, Math.floor((nowMs - new Date(b.start).getTime()) / 60_000)),
+            manual: !!b.addedBy,
+            note: b.adjustmentNote ?? null,
+          })),
           sessionId: s?._id ?? null,
           attendanceId: r?._id ?? null,
           source: r?.source ?? (s ? 'tracker' : null),

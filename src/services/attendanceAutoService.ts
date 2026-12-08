@@ -2,7 +2,7 @@
 import Attendance from '../model/attendance';
 import Employee from '../model/employee';
 import { officeDayKey } from '../utils/attendanceHelper';
-import { syncAttendanceDay } from './attendanceDaySync';
+import { syncAttendanceDay, closeForgottenDays } from './attendanceDaySync';
 import type { IUser } from '../model/user';
 
 /**
@@ -25,12 +25,17 @@ export async function markArrival(user: IUser): Promise<void> {
         .select('_id user employeeId name department')
         .lean(),
       Attendance.findOne({ user: user._id, date: today, isDeleted: false })
-        .select('source arrivalAt status')
+        .select('source arrivalAt status halfDayLeave')
         .lean(),
     ]);
     if (!emp) return;
+
+    // Close earlier days the person forgot to end (default leaving time).
+    await closeForgottenDays(emp._id).catch((e) => console.error('closeForgottenDays failed (non-fatal):', e));
+
     // Admin marks and approved leave days are never touched by logins.
-    if (existing && (existing.source === 'manual' || existing.status === 'leave')) return;
+    // A half-day leave still records the worked half.
+    if (existing && (existing.source === 'manual' || (existing.status === 'leave' && !existing.halfDayLeave))) return;
 
     if (!existing) {
       try {

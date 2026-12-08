@@ -131,6 +131,13 @@ function attendanceCredit(row: any): { credit: number; reason: string } {
   if (status === 'holiday' || row.isHoliday === true) {
     return { credit: 1, reason: 'holiday' };
   }
+  if (status === 'leave' && (row.halfDayLeave === 'first' || row.halfDayLeave === 'second')) {
+    // Half-day leave: the leave half (if paid) plus the half worked.
+    const credit = (row.isPaid === false ? 0 : 0.5) + (row.arrivalAt ? 0.5 : 0);
+    if (credit >= 1) return { credit: 1, reason: 'leave' };
+    if (credit > 0) return { credit: 0.5, reason: 'half_day' };
+    return { credit: 0, reason: 'unpaid_leave' };
+  }
   if (status === 'leave' || status === 'on_leave') {
     // Leave taken without balance (or of type "Unpaid") earns nothing.
     if (row.isPaid === false) return { credit: 0, reason: 'unpaid_leave' };
@@ -242,7 +249,7 @@ async function computePayroll(
     date: { $gte: start, $lte: end },
   })
     .select(
-      'date status halfDay isHoliday isPaid arrivalAt departureAt workedHours isDeleted'
+      'date status halfDay halfDayLeave isHoliday isPaid arrivalAt departureAt workedHours isDeleted'
     )
     .lean();
 

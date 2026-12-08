@@ -44,6 +44,11 @@ export interface IAttendance extends Document {
   /** For leave rows: false when the day is unpaid (no balance / Unpaid type). */
   isPaid: boolean;
 
+  /** Half-day leave: which half was approved as leave (the other half is worked). */
+  halfDayLeave?: 'first' | 'second' | null;
+  /** True when the departure was filled in from the assigned leaving time (forgot to end the day). */
+  departureIsDefault?: boolean;
+
   // ── Derived status ───────────────────────────────────────────────
   status: AttendanceStatus;
 
@@ -107,6 +112,8 @@ const attendanceSchema = new Schema<IAttendance, IAttendanceModel>(
     netWorkMin: { type: Number, default: 0, min: 0 },
 
     isPaid: { type: Boolean, default: true },
+    halfDayLeave: { type: String, enum: ['first', 'second', null], default: null },
+    departureIsDefault: { type: Boolean, default: false },
 
     status: {
       type: String,
