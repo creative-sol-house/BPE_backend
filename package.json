@@ -34,7 +34,8 @@
     "node-cron": "^4.6.0",
     "nodemailer": "^10.0.10",
     "pdfkit": "^0.20.2",
-    "pizzip": "^3.3.0"
+    "pizzip": "^3.3.0",
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -50,6 +51,7 @@
     "@types/node-cron": "^3.0.11",
     "@types/pdfkit": "^0.17.6",
     "@types/pizzip": "^3.0.5",
+    "@types/web-push": "^3.6.4",
     "@typescript-eslint/eslint-plugin": "^8.69.0",
     "@typescript-eslint/parser": "^8.69.0",
     "bcryptjs": "^3.0.3",

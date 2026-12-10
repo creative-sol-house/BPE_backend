@@ -11,6 +11,7 @@ import { connectDB } from './database/db';
 import allRoutes from './route/allRoute';
 import { errorHandler } from './middleware/errorHandler';
 import { startCleanupCron } from './cron/cleanupPendingUsers';
+import { startPushReminderCron } from './cron/pushReminders';
 
 // DNS fix (needed in some regions for MongoDB Atlas)
 dns.setServers(['8.8.8.8', '1.1.1.1']);
@@ -24,6 +25,7 @@ app.set('trust proxy', 1);        // 👈 ADD THIS LINE
 
 connectDB().then(() => {
   startCleanupCron();          // 👈 start cron AFTER DB is connected
+  startPushReminderCron();
 });
 
 // ─────────────────────────────────────────────

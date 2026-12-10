@@ -451,7 +451,7 @@ export async function login(req: AuthRequest, res: Response) {
       PendingUser.findOne({
         $or: [{ email: normalized }, { username: normalized }],
       }).select('+password'),
-      User.findByCredentials(identifier),
+      User.findByCredentials(normalized),
     ]);
 
     if (pending) {
