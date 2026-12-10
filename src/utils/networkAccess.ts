@@ -1,15 +1,9 @@
 // utils/networkAccess.ts
 import { Request } from 'express';
 
+// Only employees listed here are limited to a network. Everyone else can log in from anywhere.
 const RESTRICTED_EMP_IPS: Record<string, string[]> = {
-  'EMP-00003': ['119.73.101.47'], // Aqdas Eman
-  'EMP-00004': ['119.73.101.47'], // Aiza Amir
-  'EMP-00005': ['119.73.101.71'], // Hajra Shahbaz
-  'EMP-00006': ['119.73.101.47'], // Syed Zurain Haider Shah
-};
-
-const RESTRICTED_USER_IPS: Record<string, string[]> = {
-  '6af4666c6b9d5e87922f2d8f': ['119.73.101.71'],
+  'EMP-00006': ['119.73.101.168'], // Syed Zurain Haider Shah
 };
 
 export function normalizeIp(rawIp?: string | null): string {
@@ -77,19 +71,9 @@ export function isNetworkRestrictionEnabled(): boolean {
 
 export function isAllowedForEmployee(
   empId: unknown,
-  clientIp: string,
-  userId?: unknown
+  clientIp: string
 ): boolean {
   if (!isNetworkRestrictionEnabled()) return true;
-
-  const normalizedUserId = userId ? String(userId).trim().toLowerCase() : '';
-  const hasUserRestriction =
-    Boolean(normalizedUserId) &&
-    Object.prototype.hasOwnProperty.call(RESTRICTED_USER_IPS, normalizedUserId);
-
-  if (hasUserRestriction && !isIpInAllowlist(RESTRICTED_USER_IPS[normalizedUserId], clientIp)) {
-    return false;
-  }
 
   if (!empId) return true;
   const normalizedEmpId = String(empId).trim().toUpperCase();

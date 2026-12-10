@@ -536,7 +536,7 @@ console.log('[IP CHECK]', {
   vercelForwardedFor: req.headers['x-vercel-forwarded-for'],
 });
 
-    if (!isAllowedForEmployee(empId, clientIp, userId)) {
+    if (!isAllowedForEmployee(empId, clientIp)) {
       return res.status(403).json({
         success: false,
         message: 'Login is only permitted from the authorized network.',
@@ -624,7 +624,7 @@ export async function refreshToken(req: AuthRequest, res: Response) {
     }
 
     // Network-restricted employees must not extend a session from elsewhere.
-    if (!isAllowedForEmployee(extractEmpId(user), getClientIp(req), extractUserId(user))) {
+    if (!isAllowedForEmployee(extractEmpId(user), getClientIp(req))) {
       return res.status(403).json({
         success: false,
         message: 'Access is only permitted from the authorized network.',
@@ -663,10 +663,9 @@ export async function logout(req: AuthRequest, res: Response) {
   try {
     if (req.user) {
       const empId = extractEmpId(req.user);
-      const userId = extractUserId(req.user);
       const clientIp = getClientIp(req);
 
-      if (!isAllowedForEmployee(empId, clientIp, userId)) {
+      if (!isAllowedForEmployee(empId, clientIp)) {
         return res.status(403).json({
           success: false,
           message: 'Logout is only permitted from the authorized network.',
