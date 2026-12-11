@@ -64,7 +64,11 @@ export interface PushPayload {
 }
 
 /** Send to every device of a user. Dead subscriptions are removed. */
-export async function sendToUser(userId: Types.ObjectId | string, payload: PushPayload): Promise<number> {
+export async function sendToUser(
+  userId: Types.ObjectId | string,
+  payload: PushPayload,
+  opts: { ttlSec?: number } = {}
+): Promise<number> {
   if (!pushConfigured()) return 0;
   const subs = await PushSubscription.find({ user: userId }).lean();
   let sent = 0;
@@ -74,7 +78,7 @@ export async function sendToUser(userId: Types.ObjectId | string, payload: PushP
         await webpush.sendNotification(
           { endpoint: s.endpoint, keys: s.keys },
           JSON.stringify(payload),
-          { TTL: 60 * 30, urgency: 'high' }
+          { TTL: opts.ttlSec ?? 60 * 30, urgency: 'high' }
         );
         sent++;
         await PushSubscription.updateOne({ _id: s._id }, { $set: { lastSuccessAt: new Date() } });

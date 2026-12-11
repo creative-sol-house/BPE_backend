@@ -23,6 +23,7 @@ import employeeBankAccountRoutes from './employeeBankAccountRoutes';
 import meRoute from './meRoute';
 import workLogRoutes from './workLogRoute';
 import pushRoutes from './pushRoute';
+import notificationRoutes from './notificationRoute';
 
 const router = Router();
 
@@ -32,6 +33,7 @@ router.use('/users', userRoutes);
 router.use('/uploads', uploadRoutes);
 router.use('/me', meRoute);
 router.use('/push', pushRoutes);
+router.use('/notifications', notificationRoutes);
 
 // ─── HR / Employees ────────────────────────────────────────────────────
 router.use('/employees', emprouter);

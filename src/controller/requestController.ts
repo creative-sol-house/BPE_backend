@@ -6,7 +6,11 @@ import EmployeeRequest, {
   type RequestType,
 } from '../model/EmployeeRequest';
 import Employee from '../model/employee';
+import EmployeeBankAccount from '../model/EmployeeBankAccount';
+import { todayKey } from '../model/AttendanceSession';
 import { AuthRequest } from '../middleware/auth';
+import { buildRegister } from './attendanceRegisterController';
+import { clearRequestNotifications, notifyNewRequest } from '../services/notificationService';
 import {
   computeWorkingDays,
   checkLeaveFits,
@@ -37,6 +41,7 @@ function defaultSubject(type: RequestType): string {
     wfh: 'Work From Home Request',
     overtime: 'Overtime Request',                 // ← NEW
     break: 'Extra Break Request',
+    bank_account: 'Change Bank Account Request',
   };
   return map[type];
 }
@@ -75,6 +80,54 @@ function normalizeBreakData(d: any): string | null {
     return `break: you can request up to ${MAX_BREAK_REQUEST_MIN} minutes`;
   }
   d.breakMinutes = Math.round(minutes);
+  return null;
+}
+
+/** Only the approval step fills these in; the submitter cannot send them. */
+const APPROVAL_FIELDS = [
+  'approvedCheckIn',
+  'approvedCheckOut',
+  'approvedBreakMinutes',
+  'approvedOvertimeHours',
+  'approvedOvertimeRatePerHour',
+  'approvedOvertimeAmount',
+  'paidDays',
+  'unpaidDays',
+  'shiftExcused',
+  'previousBankName',
+  'previousAccountNumber',
+];
+function submittedData(data: any): any {
+  const copy = { ...data };
+  for (const f of APPROVAL_FIELDS) delete copy[f];
+  return copy;
+}
+
+/** Validate + normalise attendance-correction fields in place. */
+function normalizeCorrectionData(d: any): string | null {
+  const raw = d.correctionDate;
+  const iso = raw instanceof Date ? raw.toISOString().slice(0, 10) : String(raw ?? '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return 'Choose the date to correct';
+  d.correctionDate = new Date(iso + 'T00:00:00.000Z');
+  if (d.correctionDate > todayKey()) return 'You can only correct today or a past day';
+  if (!d.claimedCheckIn && !d.claimedCheckOut) return 'Enter the correct check-in or check-out time';
+  return null;
+}
+
+/** Validate + normalise bank-account fields in place. */
+function normalizeBankData(d: any): string | null {
+  const text = (v: unknown) => String(v ?? '').trim();
+  d.bankName = text(d.bankName);
+  d.accountTitle = text(d.accountTitle);
+  d.accountNumber = text(d.accountNumber);
+  d.iban = text(d.iban).replace(/\s+/g, '').toUpperCase() || undefined;
+  d.accountType = text(d.accountType) || 'savings';
+  if (!d.bankName) return 'Enter the bank name';
+  if (!d.accountTitle) return 'Enter the account title';
+  if (!/^[A-Za-z0-9][A-Za-z0-9 -]{3,58}$/.test(d.accountNumber)) return 'Enter a valid account number';
+  if (d.iban && !/^[A-Z]{2}\d{2}[A-Z0-9]{10,30}$/.test(d.iban)) {
+    return 'Enter a valid IBAN, or leave it blank';
+  }
   return null;
 }
 
@@ -164,6 +217,62 @@ async function decorateRequest(doc: any): Promise<any> {
   return decorateWithLoanPreview(withBalance);
 }
 
+/**
+ * What the approver needs to see next to the request: the attendance of the
+ * day(s) it is about, or the bank account it would replace.
+ */
+async function decorateWithContext(obj: any): Promise<any> {
+  try {
+    const employee = obj.employee?._id ?? obj.employee;
+    const d = obj.data || {};
+
+    if (obj.type === 'bank_account') {
+      const current = await EmployeeBankAccount.findOne({ employee, isDeleted: false, isPrimary: true })
+        .select('bankName accountTitle accountNumber accountType branchName branchCode iban status')
+        .lean();
+      return { ...obj, currentBankAccount: current ?? null };
+    }
+
+    const single = d.correctionDate ?? d.permissionDate ?? d.overtimeDate ?? d.breakDate;
+    const from = single ?? d.fromDate;
+    if (!from) return obj;
+    const DAY = 86_400_000;
+    const midnight = (v: any) => new Date(new Date(v).toISOString().slice(0, 10) + 'T00:00:00.000Z');
+    const start = midnight(from);
+    const last = midnight(single ?? d.toDate ?? from);
+    const days = Math.min(31, Math.max(1, Math.round((last.getTime() - start.getTime()) / DAY) + 1));
+    const end = new Date(start.getTime() + (days - 1) * DAY);
+    const register = await buildRegister(start, end, days, { _id: employee, isDeleted: false }, todayKey(), {
+      includeInactive: true,
+    });
+    return { ...obj, attendanceDays: register.data };
+  } catch (e) {
+    console.error('decorateWithContext failed (non-fatal):', e);
+    return obj;
+  }
+}
+
+/** Applies the request's change, marks it approved and saves it. */
+async function finalizeApproval(doc: any, req: AuthRequest, note: string): Promise<void> {
+  const { runHandlerForApproval, runAfterApproval } = await import('../services/requestHandlers');
+  // Set first, so the records it changes show who approved them.
+  doc.decidedBy = req.user!._id;
+  doc.decidedByName = req.user!.name ?? '';
+  const effects = await runHandlerForApproval(doc);
+
+  doc.status = 'approved';
+  doc.decidedAt = new Date();
+  doc.decisionNote = note;
+  if (effects) doc.appliedEffects = effects;
+  await doc.save();
+
+  try {
+    await runAfterApproval(doc);
+  } catch (e) {
+    console.error('runAfterApproval failed (non-fatal):', e);
+  }
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // SUBMIT  — POST /api/requests
 // ══════════════════════════════════════════════════════════════════════════
@@ -185,21 +294,7 @@ async function approveOnBehalf(doc: any, req: AuthRequest): Promise<void> {
     doc.markModified('data');
   }
 
-  const { runHandlerForApproval } = await import('../services/requestHandlers');
-  const effects = await runHandlerForApproval(doc);
-
-  doc.status = 'approved';
-  doc.decidedBy = req.user!._id;
-  doc.decidedByName = req.user!.name ?? '';
-  doc.decidedAt = new Date();
-  doc.decisionNote = 'Raised and approved by HR / admin';
-  if (effects) doc.appliedEffects = effects;
-  await doc.save();
-
-  if (doc.type === 'break' && doc.data.breakDate) {
-    const { default: AttendanceSession } = await import('../model/AttendanceSession');
-    await AttendanceSession.syncApprovedBreakMinutes(doc.employee, doc.data.breakDate);
-  }
+  await finalizeApproval(doc, req, 'Raised and approved by HR / admin');
 }
 
 export async function submitRequest(req: AuthRequest, res: Response): Promise<void> {
@@ -242,7 +337,7 @@ export async function submitRequest(req: AuthRequest, res: Response): Promise<vo
       }
     }
 
-    const normalized: any = { ...data };
+    const normalized: any = submittedData(data);
     let warning: string | undefined;
 
     if (type === 'leave' || type === 'wfh') {
@@ -398,15 +493,27 @@ export async function submitRequest(req: AuthRequest, res: Response): Promise<vo
     }
 
     if (type === 'attendance_correction') {
-      if (!normalized.correctionDate) {
-        bad(res, 'attendance_correction: correctionDate is required');
+      const err = normalizeCorrectionData(normalized);
+      if (err) {
+        bad(res, err);
         return;
       }
-      if (!normalized.claimedCheckIn && !normalized.claimedCheckOut) {
-        bad(
-          res,
-          'attendance_correction: provide at least one of claimedCheckIn / claimedCheckOut'
-        );
+    }
+
+    if (type === 'bank_account') {
+      const err = normalizeBankData(normalized);
+      if (err) {
+        bad(res, err);
+        return;
+      }
+      const open = await EmployeeRequest.exists({
+        employee: employee._id,
+        type: 'bank_account',
+        status: 'pending',
+        isDeleted: false,
+      });
+      if (open) {
+        bad(res, 'There is already a pending bank account change. Cancel it first to send a new one.');
         return;
       }
     }
@@ -463,7 +570,10 @@ export async function submitRequest(req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
-    const decorated = await decorateRequest(doc);
+    const [decorated] = await Promise.all([
+      decorateRequest(doc),
+      notifyNewRequest(doc, employee.name, req.user!._id),
+    ]);
 
     res.status(201).json({
       success: true,
@@ -516,7 +626,7 @@ export async function editRequest(req: AuthRequest, res: Response): Promise<void
     if (subject !== undefined) doc.subject = String(subject).trim();
 
     if (data !== undefined && typeof data === 'object') {
-      Object.assign(doc.data, data);
+      Object.assign(doc.data, submittedData(data));
 
       if (doc.type === 'leave' || doc.type === 'wfh') {
         if (doc.data.fromDate && doc.data.toDate) {
@@ -550,6 +660,15 @@ export async function editRequest(req: AuthRequest, res: Response): Promise<void
 
       if (doc.type === 'break') {
         const err = normalizeBreakData(doc.data);
+        if (err) {
+          bad(res, err);
+          return;
+        }
+      }
+
+      if (doc.type === 'attendance_correction' || doc.type === 'bank_account') {
+        const err =
+          doc.type === 'bank_account' ? normalizeBankData(doc.data) : normalizeCorrectionData(doc.data);
         if (err) {
           bad(res, err);
           return;
@@ -642,6 +761,7 @@ export async function cancelRequest(req: AuthRequest, res: Response): Promise<vo
     doc.cancelledBy = req.user!._id;
     doc.cancelledAt = new Date();
     await doc.save();
+    await clearRequestNotifications(doc._id);
 
     res.json({ success: true, message: 'Request cancelled', data: doc });
   } catch (err: any) {
@@ -659,6 +779,9 @@ export async function cancelRequest(req: AuthRequest, res: Response): Promise<vo
 //   approvedOvertimeFromTime      (string)  — override start time
 //   approvedOvertimeToTime        (string)  — override end time
 //   note                          (string)  — decision note
+//
+// For attendance corrections: approvedCheckIn / approvedCheckOut ("HH:mm"),
+// the final times; '' keeps the time that is on record.
 // ══════════════════════════════════════════════════════════════════════════
 export async function approveRequest(req: AuthRequest, res: Response): Promise<void> {
   try {
@@ -670,6 +793,8 @@ export async function approveRequest(req: AuthRequest, res: Response): Promise<v
       approvedOvertimeFromTime,
       approvedOvertimeToTime,
       approvedBreakMinutes,
+      approvedCheckIn,
+      approvedCheckOut,
     } = req.body;
 
     const doc = await EmployeeRequest.findOne({
@@ -766,12 +891,29 @@ export async function approveRequest(req: AuthRequest, res: Response): Promise<v
       doc.markModified('data');
     }
 
-    const { runHandlerForApproval } = await import('../services/requestHandlers');
+    // ── ATTENDANCE CORRECTION: the approver sets the final times ─────────
+    if (doc.type === 'attendance_correction') {
+      for (const [field, value] of [
+        ['approvedCheckIn', approvedCheckIn],
+        ['approvedCheckOut', approvedCheckOut],
+      ] as const) {
+        if (value === undefined || value === null) continue;
+        if (typeof value !== 'string' || !/^(([01]\d|2[0-3]):([0-5]\d))?$/.test(value)) {
+          bad(res, 'Times must be in HH:mm format');
+          return;
+        }
+        doc.data[field] = value;
+      }
+      doc.markModified('data');
+    }
 
-    let effects: any = null;
     try {
-      effects = await runHandlerForApproval(doc);
+      await finalizeApproval(doc, req, note ? String(note).trim() : '');
     } catch (e: any) {
+      if (e?.status === 400) {
+        bad(res, e.message);
+        return;
+      }
       console.error('approveRequest: handler failed', e);
       res.status(500).json({
         success: false,
@@ -779,22 +921,7 @@ export async function approveRequest(req: AuthRequest, res: Response): Promise<v
       });
       return;
     }
-
-    doc.status = 'approved';
-    doc.decidedBy = req.user!._id;
-    doc.decidedByName = req.user!.name ?? '';
-    doc.decidedAt = new Date();
-    doc.decisionNote = note ? String(note).trim() : '';
-    if (effects) doc.appliedEffects = effects;
-
-    await doc.save();
-
-    // Approved extra break → raise that day's allowance (if the day exists
-    // already; otherwise it is picked up when the day starts).
-    if (doc.type === 'break' && doc.data.breakDate) {
-      const { default: AttendanceSession } = await import('../model/AttendanceSession');
-      await AttendanceSession.syncApprovedBreakMinutes(doc.employee, doc.data.breakDate);
-    }
+    await clearRequestNotifications(doc._id);
 
     const decorated = await decorateRequest(doc);
 
@@ -832,6 +959,7 @@ export async function rejectRequest(req: AuthRequest, res: Response): Promise<vo
     doc.decidedAt = new Date();
     doc.decisionNote = note ? String(note).trim() : '';
     await doc.save();
+    await clearRequestNotifications(doc._id);
 
     res.json({ success: true, message: 'Request rejected', data: doc });
   } catch (err: any) {
@@ -996,7 +1124,7 @@ export async function getRequest(req: AuthRequest, res: Response): Promise<void>
       return;
     }
 
-    const decorated = await decorateRequest(doc);
+    const decorated = await decorateWithContext(await decorateRequest(doc));
 
     res.json({ success: true, data: decorated });
   } catch (err: any) {

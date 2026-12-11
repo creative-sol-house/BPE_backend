@@ -99,6 +99,8 @@ export function evaluateDay(input: {
   nowMs?: number;
   /** Approved half-day leave: that half is not expected at work. */
   halfDayLeave?: 'first' | 'second' | null;
+  /** Approved permission hours ("HH:mm"): excused at the start or end of the shift. */
+  permissions?: { from: string; to: string }[];
 }): DayMetrics {
   const full = shiftWindow(input.day, input.emp);
   let { start, end, shiftMin } = full;
@@ -106,6 +108,20 @@ export function evaluateDay(input: {
     const mid = new Date(Math.round((start.getTime() + end.getTime()) / 2));
     if (input.halfDayLeave === 'first') start = mid;
     else end = mid;
+    shiftMin = Math.max(0, Math.round((end.getTime() - start.getTime()) / 60_000));
+  }
+  // Extra time is still measured against the real shift, not the excused one.
+  const extraBefore = start;
+  const extraAfter = end;
+  if (input.permissions?.length) {
+    const grace = LATE_GRACE_MIN * 60_000;
+    for (const p of [...input.permissions].sort((a, b) => a.from.localeCompare(b.from))) {
+      const from = officeClock(input.day, p.from, '09:00');
+      const to = officeClock(input.day, p.to, '18:00');
+      if (to <= start || from >= end) continue;
+      if (from.getTime() <= start.getTime() + grace) start = to < end ? to : end;
+      else if (to.getTime() >= end.getTime() - grace) end = from;
+    }
     shiftMin = Math.max(0, Math.round((end.getTime() - start.getTime()) / 60_000));
   }
   const base: DayMetrics = {
@@ -143,8 +159,8 @@ export function evaluateDay(input: {
 
   const lateByMin = mins(arrival.getTime() - start.getTime());
   const isLate = arrival.getTime() > start.getTime() + LATE_GRACE_MIN * 60_000;
-  const earlyArrivalMin = mins(start.getTime() - arrival.getTime());
-  const overtimeMin = endMs ? mins(endMs - Math.max(end.getTime(), arrival.getTime())) : 0;
+  const earlyArrivalMin = mins(extraBefore.getTime() - arrival.getTime());
+  const overtimeMin = endMs ? mins(endMs - Math.max(extraAfter.getTime(), arrival.getTime())) : 0;
   // A half-day leave already covers the other half: no half-day penalty.
   const isHalfDay = !input.halfDayLeave && !!input.departure && officeMin < shiftMin * HALF_DAY_RATIO;
 

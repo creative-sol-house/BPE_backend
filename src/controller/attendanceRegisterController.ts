@@ -18,6 +18,7 @@ import Employee from '../model/employee';
 import { AuthRequest } from '../middleware/auth';
 import { evaluateDay, loadCalendar, LATE_GRACE_MIN, HALF_DAY_RATIO } from '../utils/workRules';
 import { defaultDepartureFor } from '../services/attendanceDaySync';
+import { loadPermissionWindows } from '../services/permissionWindows';
 import { Types } from 'mongoose';
 
 export type RegisterStatus =
@@ -109,7 +110,7 @@ export async function getMyAttendanceRegister(req: AuthRequest, res: Response): 
   }
 }
 
-async function buildRegister(
+export async function buildRegister(
   from: Date,
   to: Date,
   dayCount: number,
@@ -125,10 +126,11 @@ async function buildRegister(
       .lean();
     // One person (or self view): only fetch their rows.
     const who = narrow ? { employee: { $in: employees.map((e: any) => e._id) } } : {};
-    const [sessions, rows, calendar] = await Promise.all([
+    const [sessions, rows, calendar, permissionsOn] = await Promise.all([
       AttendanceSession.find({ date: { $gte: from, $lte: to }, isDeleted: false, ...who }).lean(),
       Attendance.find({ date: { $gte: from, $lte: to }, isDeleted: false, ...who }).lean(),
       loadCalendar(),
+      loadPermissionWindows(from, to),
     ]);
 
     const sessionByKey = new Map<string, any>();
@@ -190,6 +192,7 @@ async function buildRegister(
           live: active,
           nowMs,
           halfDayLeave,
+          permissions: permissionsOn(emp._id, day),
         });
         const officeMin = m.officeMin;
         const netWorkMin = m.netWorkMin;

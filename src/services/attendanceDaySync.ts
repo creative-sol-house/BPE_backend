@@ -10,6 +10,7 @@ import { Types } from 'mongoose';
 import Attendance from '../model/attendance';
 import Employee from '../model/employee';
 import AttendanceSession, { liveBreakTotal, recomputeBreakTotals } from '../model/AttendanceSession';
+import { loadPermissionWindows } from './permissionWindows';
 import { evaluateDay, loadCalendar, shiftWindow, officeDayKey, type ShiftTimes } from '../utils/workRules';
 
 const LOCKED_STATUSES = new Set(['leave', 'wfh']);
@@ -19,13 +20,14 @@ export async function syncAttendanceDay(
   day: Date,
   opts: { departureAt?: Date | null; clearDeparture?: boolean; defaultDeparture?: boolean } = {}
 ): Promise<void> {
-  const [emp, session, row, calendar] = await Promise.all([
+  const [emp, session, row, calendar, permissionsOn] = await Promise.all([
     Employee.findOne({ _id: employeeId, isDeleted: false })
       .select('user employeeId name department standardCheckIn standardCheckOut')
       .lean(),
     AttendanceSession.findOne({ employee: employeeId, date: day, isDeleted: false }),
     Attendance.findOne({ employee: employeeId, date: day }),
     loadCalendar(),
+    loadPermissionWindows(day, day, employeeId),
   ]);
   if (!emp) return;
 
@@ -55,7 +57,16 @@ export async function syncAttendanceDay(
   }
 
   const breakMin = session ? liveBreakTotal(session) : row?.breakMin ?? 0;
-  const m = evaluateDay({ day, emp, arrival, departure, breakMin, offDay: !!offDay, halfDayLeave: halfLeave });
+  const m = evaluateDay({
+    day,
+    emp,
+    arrival,
+    departure,
+    breakMin,
+    offDay: !!offDay,
+    halfDayLeave: halfLeave,
+    permissions: permissionsOn(emp._id, day),
+  });
 
   const dayStatus = offDay ? offDay.kind : arrival ? m.status : 'absent';
 

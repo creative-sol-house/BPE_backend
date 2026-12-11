@@ -13,7 +13,8 @@ export type RequestType =
   | 'permission'
   | 'wfh'
   | 'overtime'                     // ← NEW
-  | 'break';                       // extra break minutes
+  | 'break'                        // extra break minutes
+  | 'bank_account';                // change the salary bank account
 
 export const REQUEST_TYPES: RequestType[] = [
   'leave',
@@ -27,6 +28,7 @@ export const REQUEST_TYPES: RequestType[] = [
   'wfh',
   'overtime',                      // ← NEW
   'break',
+  'bank_account',
 ];
 
 export type RequestStatus =
@@ -77,12 +79,17 @@ export interface IRequestTypeData {
   fromTime?: string;
   toTime?: string;
   hours?: number;
+  /** Set on approval: these hours do not count as late / half day. */
+  shiftExcused?: boolean;
 
   // ── attendance_correction ──
   correctionDate?: Date;
   claimedCheckIn?: string;
   claimedCheckOut?: string;
   correctionNote?: string;
+  /** Final times set by the approver ('' = leave that time as it was). */
+  approvedCheckIn?: string;
+  approvedCheckOut?: string;
 
   // ── salary_certificate / experience_letter ──
   addressedTo?: string;
@@ -120,6 +127,18 @@ export interface IRequestTypeData {
   breakToTime?: string;           // optional "HH:mm"
   breakMinutes?: number;          // minutes requested
   approvedBreakMinutes?: number;  // set on approval (approver may adjust)
+
+  // ── bank_account (new salary account; applied on approval) ───────────
+  bankName?: string;
+  accountTitle?: string;
+  accountNumber?: string;
+  accountType?: 'savings' | 'current' | 'salary' | 'other';
+  branchName?: string;
+  branchCode?: string;
+  iban?: string;
+  /** The account it replaced, noted on approval. */
+  previousBankName?: string;
+  previousAccountNumber?: string;
 }
 
 // ─── Main document ────────────────────────────────────────────────────────
@@ -209,6 +228,7 @@ const typeDataSchema = new Schema<IRequestTypeData>(
       match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'toTime must be HH:mm'],
     },
     hours: { type: Number, min: 0, max: 24 },
+    shiftExcused: { type: Boolean },
 
     // attendance correction
     correctionDate: { type: Date },
@@ -221,6 +241,14 @@ const typeDataSchema = new Schema<IRequestTypeData>(
       match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'claimedCheckOut must be HH:mm'],
     },
     correctionNote: { type: String, trim: true, maxlength: 500 },
+    approvedCheckIn: {
+      type: String,
+      match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'approvedCheckIn must be HH:mm'],
+    },
+    approvedCheckOut: {
+      type: String,
+      match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'approvedCheckOut must be HH:mm'],
+    },
 
     // letters
     addressedTo: { type: String, trim: true, maxlength: 200 },
@@ -269,6 +297,17 @@ const typeDataSchema = new Schema<IRequestTypeData>(
     },
     breakMinutes: { type: Number, min: 1, max: 480 },
     approvedBreakMinutes: { type: Number, min: 0, max: 480 },
+
+    // ── bank account ─────────────────────────────────────────────────────
+    bankName: { type: String, trim: true, maxlength: 200 },
+    accountTitle: { type: String, trim: true, maxlength: 200 },
+    accountNumber: { type: String, trim: true, maxlength: 60 },
+    accountType: { type: String, enum: ['savings', 'current', 'salary', 'other'] },
+    branchName: { type: String, trim: true, maxlength: 200 },
+    branchCode: { type: String, trim: true, maxlength: 40 },
+    iban: { type: String, trim: true, uppercase: true, maxlength: 34 },
+    previousBankName: { type: String, trim: true, maxlength: 200 },
+    previousAccountNumber: { type: String, trim: true, maxlength: 60 },
   },
   { _id: false }
 );
@@ -407,6 +446,12 @@ employeeRequestSchema.pre('validate', function () {
     case 'break':
       check(!d.breakDate, 'break: breakDate is required');
       check(!(Number(d.breakMinutes) > 0), 'break: breakMinutes is required');
+      break;
+
+    case 'bank_account':
+      check(!d.bankName, 'bank_account: bankName is required');
+      check(!d.accountTitle, 'bank_account: accountTitle is required');
+      check(!d.accountNumber, 'bank_account: accountNumber is required');
       break;
 
     case 'overtime':                                              // ← NEW

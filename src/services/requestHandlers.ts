@@ -1,5 +1,5 @@
 // service/requestHandlers.ts
-import mongoose, { Types } from 'mongoose';
+import { Types } from 'mongoose';
 import {
   type IEmployeeRequest,
   type RequestType,
@@ -7,6 +7,12 @@ import {
 import Employee from '../model/employee';
 import { computeWorkingDays, toMidnightUTC } from './requestHelpers';
 import { syncAttendanceDay } from './attendanceDaySync';
+import { loadPermissionWindows } from './permissionWindows';
+import Attendance from '../model/attendance';
+import AttendanceSession, { liveBreakTotal, recomputeBreakTotals } from '../model/AttendanceSession';
+import EmployeeBankAccount from '../model/EmployeeBankAccount';
+import { evaluateDay, loadCalendar, shiftWindow } from '../utils/workRules';
+import { OFFICE_TZ_OFFSET_MIN, officeClock } from '../utils/attendanceHelper';
 
 // ══════════════════════════════════════════════════════════════════════════
 // ATTENDANCE UPSERT HELPER
@@ -24,13 +30,6 @@ async function upsertAttendanceDay(
   day: Date,
   patch: Record<string, any>
 ): Promise<'created' | 'updated' | 'skipped'> {
-  let Attendance: any;
-  try {
-    Attendance = mongoose.model('Attendance');
-  } catch {
-    return 'skipped';
-  }
-
   const date = toMidnightUTC(day);
 
   // Include soft-deleted rows: (employee, date) is unique, so a deleted row
@@ -41,16 +40,8 @@ async function upsertAttendanceDay(
     if (!existing.isDeleted && (existing.status === 'holiday' || existing.status === 'weekend')) {
       return 'skipped';
     }
-    Object.assign(existing, {
-      isDeleted: false,
-      lateByMin: 0,
-      earlyArrivalMin: 0,
-      overtimeMin: 0,
-      extraTimeMin: 0,
-      breakMin: 0,
-      netWorkMin: 0,
-      ...patch,
-    });
+    // Work already recorded on the day is kept unless the patch resets it.
+    Object.assign(existing, { isDeleted: false, ...patch });
     await existing.save();
     return 'updated';
   }
@@ -164,6 +155,12 @@ async function applyLeaveEffects(
             departureAt: null,
             departureIsDefault: false,
             workedHours: 0,
+            lateByMin: 0,
+            earlyArrivalMin: 0,
+            overtimeMin: 0,
+            extraTimeMin: 0,
+            breakMin: 0,
+            netWorkMin: 0,
             source: 'auto',
             notes,
           }
@@ -228,7 +225,8 @@ async function applyWFHEffects(
 
   for (const d of workingDates) {
     const res = await upsertAttendanceDay(employee, d, {
-      status: 'present',
+      status: 'wfh',
+      lateByMin: 0,
       source: 'auto',
       notes: `WFH approved${
         req.data.reason ? `: ${req.data.reason.slice(0, 180)}` : ''
@@ -249,30 +247,17 @@ async function applyWFHEffects(
 // ══════════════════════════════════════════════════════════════════════════
 // HANDLER: permission  (approved)
 // ══════════════════════════════════════════════════════════════════════════
+// The approved hours are excused: coming in late or leaving early inside them
+// does not count as late or half day. The rule itself is applied wherever the
+// day is evaluated (see permissionWindows.ts), so a future day works too.
 async function applyPermissionEffects(
   req: IEmployeeRequest
 ): Promise<NonNullable<IEmployeeRequest['appliedEffects']>> {
-  const employee = await loadEmployeeForAttendance(req.employee);
-  if (!employee) {
-    return {
-      attendanceRowsCreated: 0,
-      attendanceRowsUpdated: 0,
-      appliedAt: new Date(),
-      notes: 'Employee not found',
-    };
-  }
-
-  const patch = {
-    source: 'auto' as const,
-    notes: `Permission ${req.data.fromTime}–${req.data.toTime} (${req.data.hours}h)`,
-  };
-
-  const res = await upsertAttendanceDay(employee, req.data.permissionDate!, patch);
-
+  req.data.shiftExcused = true;
+  (req as any).markModified?.('data');
   return {
-    attendanceRowsCreated: res === 'created' ? 1 : 0,
-    attendanceRowsUpdated: res === 'updated' ? 1 : 0,
     appliedAt: new Date(),
+    notes: `${req.data.fromTime} to ${req.data.toTime} excused`,
   };
 }
 
@@ -349,100 +334,200 @@ async function applyLoanEffects(
 
 // ══════════════════════════════════════════════════════════════════════════
 // HANDLER: attendance_correction  (approved)
+//
+// Writes the corrected times to the day's Attendance row AND to the time
+// tracker session, because the register shows whichever of the two applies.
 // ══════════════════════════════════════════════════════════════════════════
+/** A problem the approver can fix: answered with a 400, nothing is applied. */
+const fail = (message: string): Error => Object.assign(new Error(message), { status: 400 });
+
+/** "09:05" office time of an instant, for the audit note. */
+const officeHHMM = (d: Date | null): string =>
+  d ? new Date(d.getTime() + OFFICE_TZ_OFFSET_MIN * 60_000).toISOString().slice(11, 16) : 'none';
+
 async function applyAttendanceCorrectionEffects(
   req: IEmployeeRequest
 ): Promise<NonNullable<IEmployeeRequest['appliedEffects']>> {
-  const employee = await loadEmployeeForAttendance(req.employee);
-  if (!employee) {
-    return {
-      attendanceRowsCreated: 0,
-      attendanceRowsUpdated: 0,
-      appliedAt: new Date(),
-      notes: 'Employee not found',
-    };
-  }
+  const employee = await Employee.findOne({ _id: req.employee, isDeleted: false }).select(
+    'employeeId name department user standardCheckIn standardCheckOut'
+  );
+  if (!employee) throw fail('Employee not found');
 
-  const date = toMidnightUTC(req.data.correctionDate!);
+  const d = req.data;
+  const day = toMidnightUTC(d.correctionDate!);
+  const inTime = d.approvedCheckIn ?? d.claimedCheckIn;
+  const outTime = d.approvedCheckOut ?? d.claimedCheckOut;
+  if (!inTime && !outTime) throw fail('Enter the correct check-in or check-out time');
 
-  let attendance: any;
-  try {
-    attendance = mongoose.model('Attendance');
-  } catch {
-    return { attendanceRowsCreated: 0, attendanceRowsUpdated: 0, appliedAt: new Date() };
-  }
+  const [row, session, calendar, permissionsOn] = await Promise.all([
+    Attendance.findOne({ employee: employee._id, date: day }),
+    AttendanceSession.findOne({ employee: employee._id, date: day, isDeleted: false }),
+    loadCalendar(),
+    loadPermissionWindows(day, day, employee._id),
+  ]);
+  const live = row && !row.isDeleted ? row : null;
 
-  const patch: Record<string, any> = {
-    status: 'present',
-    source: 'manual',
-    notes: req.data.correctionNote?.slice(0, 300) || 'Corrected via request',
-  };
+  const arrivals = [live?.arrivalAt, session?.startAt]
+    .filter(Boolean)
+    .map((x) => new Date(x as Date).getTime());
+  const oldIn = arrivals.length ? new Date(Math.min(...arrivals)) : null;
+  const oldOutRaw = session?.endAt ?? live?.departureAt ?? null;
+  const oldOut = oldOutRaw ? new Date(oldOutRaw) : null;
 
-  if (req.data.claimedCheckIn) {
-    const [h, m] = req.data.claimedCheckIn.split(':').map(Number);
-    patch.arrivalAt = new Date(
-      Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), h, m)
-    );
-  }
-  if (req.data.claimedCheckOut) {
-    const [h, m] = req.data.claimedCheckOut.split(':').map(Number);
-    patch.departureAt = new Date(
-      Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), h, m)
-    );
-  }
+  const arrival = inTime ? officeClock(day, inTime, inTime) : oldIn;
+  let departure = outTime ? officeClock(day, outTime, outTime) : oldOut;
+  if (!arrival) throw fail('There is no check-in on this day yet. Enter the check-in time too.');
 
-  const existing = await attendance.findOne({
-    employee: req.employee,
-    date,
-    isDeleted: false,
-  });
-
-  if (existing) {
-    if (patch.arrivalAt) existing.arrivalAt = patch.arrivalAt;
-    if (patch.departureAt) existing.departureAt = patch.departureAt;
-    existing.status = patch.status;
-    existing.source = patch.source;
-    existing.notes = patch.notes;
-
-    if (existing.arrivalAt && existing.departureAt) {
-      const diffMs =
-        new Date(existing.departureAt).getTime() -
-        new Date(existing.arrivalAt).getTime();
-      existing.workedHours = Math.max(0, +(diffMs / (1000 * 60 * 60)).toFixed(2));
+  // Shifts that run past midnight end on the next calendar day.
+  if (outTime && departure && departure <= arrival) {
+    const nextDay = new Date(day.getTime() + 86_400_000);
+    if (shiftWindow(day, employee).end > officeClock(nextDay, '00:00', '00:00')) {
+      departure = new Date(departure.getTime() + 86_400_000);
     }
-
-    await existing.save();
-    return { attendanceRowsCreated: 0, attendanceRowsUpdated: 1, appliedAt: new Date() };
+  }
+  if (departure && departure <= arrival) throw fail('Check-out must be after check-in');
+  const now = Date.now();
+  if ((inTime && arrival.getTime() > now) || (outTime && departure && departure.getTime() > now)) {
+    throw fail('The corrected time is still in the future');
   }
 
-  const workedHours =
-    patch.arrivalAt && patch.departureAt
-      ? Math.max(
-          0,
-          +(
-            (patch.departureAt.getTime() - patch.arrivalAt.getTime()) /
-            (1000 * 60 * 60)
-          ).toFixed(2)
-        )
-      : 0;
+  const halfLeave = live?.status === 'leave' && live.halfDayLeave ? live.halfDayLeave : null;
+  const isWfh = live?.status === 'wfh';
+  const offDay = calendar(day);
 
-  await attendance.create({
-    employee: employee._id,
-    user: employee.user ?? null,
-    employeeId: employee.employeeId,
-    employeeName: employee.name,
-    department: employee.department ?? '',
-    date,
-    arrivalAt: patch.arrivalAt ?? null,
-    departureAt: patch.departureAt ?? null,
-    workedHours,
-    status: patch.status,
-    source: patch.source,
-    notes: patch.notes,
-    isDeleted: false,
+  // ── Tracker session ─────────────────────────────────────────────────
+  if (session) {
+    session.startAt = arrival;
+    if (outTime && departure) {
+      for (const b of session.breaks) {
+        if (b.end) continue;
+        const at = new Date(Math.max(new Date(b.start).getTime(), departure.getTime()));
+        b.end = at;
+        b.durationMin = Math.max(0, Math.round((at.getTime() - new Date(b.start).getTime()) / 60_000));
+      }
+      session.markModified('breaks');
+      session.endAt = departure;
+      session.isActive = false;
+      session.autoClosed = false;
+    }
+    recomputeBreakTotals(session);
+  }
+
+  const m = evaluateDay({
+    day,
+    emp: employee,
+    arrival,
+    departure,
+    breakMin: session ? liveBreakTotal(session) : live?.breakMin ?? 0,
+    offDay: !!offDay,
+    halfDayLeave: halfLeave,
+    permissions: permissionsOn(employee._id, day),
   });
 
-  return { attendanceRowsCreated: 1, attendanceRowsUpdated: 0, appliedAt: new Date() };
+  if (session) {
+    session.dayStatus = offDay ? offDay.kind : halfLeave ? 'present' : m.status;
+    session.scheduledEndAt = m.scheduledEndAt;
+    session.lateByMin = m.lateByMin;
+    session.earlyArrivalMin = m.earlyArrivalMin;
+    session.overtimeMin = m.overtimeMin;
+    session.extraTimeMin = m.extraTimeMin;
+    await session.save();
+  }
+
+  // ── Attendance row ──────────────────────────────────────────────────
+  const patch = {
+    arrivalAt: arrival,
+    departureAt: departure,
+    departureIsDefault: outTime || !departure ? false : !!live?.departureIsDefault,
+    workedHours: Math.round((m.netWorkMin / 60) * 100) / 100,
+    status: halfLeave ? ('leave' as const) : isWfh ? ('wfh' as const) : offDay ? offDay.kind : m.status,
+    lateByMin: m.lateByMin,
+    earlyArrivalMin: m.earlyArrivalMin,
+    overtimeMin: m.overtimeMin,
+    extraTimeMin: m.extraTimeMin,
+    breakMin: m.breakMin,
+    netWorkMin: m.netWorkMin,
+    // A day without a departure may still be running: leave it open for the
+    // tracker to finish. A completed correction is locked as a manual mark.
+    source: departure ? ('manual' as const) : ('auto' as const),
+    markedBy: req.decidedBy ?? null,
+    notes: d.correctionNote?.slice(0, 300) || 'Corrected via request',
+    isDeleted: false,
+  };
+  if (row) {
+    row.set(patch);
+    await row.save();
+  } else {
+    await Attendance.create({
+      employee: employee._id,
+      user: employee.user ?? null,
+      employeeId: employee.employeeId,
+      employeeName: employee.name,
+      department: employee.department ?? '',
+      date: day,
+      ...patch,
+    });
+  }
+
+  return {
+    attendanceRowsCreated: row ? 0 : 1,
+    attendanceRowsUpdated: row ? 1 : 0,
+    appliedAt: new Date(),
+    notes: `Check-in ${officeHHMM(oldIn)} → ${officeHHMM(arrival)}, check-out ${officeHHMM(oldOut)} → ${officeHHMM(departure)}`,
+  };
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// HANDLER: bank_account  (approved)
+// The new account becomes the employee's verified primary account. The old one
+// stays on file as a secondary account.
+// ══════════════════════════════════════════════════════════════════════════
+async function applyBankAccountEffects(
+  req: IEmployeeRequest
+): Promise<NonNullable<IEmployeeRequest['appliedEffects']>> {
+  const employee = await Employee.findOne({ _id: req.employee, isDeleted: false }).select('user');
+  if (!employee) throw fail('Employee not found');
+
+  const d = req.data;
+  const [previous, existing] = await Promise.all([
+    EmployeeBankAccount.getPrimary(employee._id),
+    EmployeeBankAccount.findOne({
+      employee: employee._id,
+      bankName: d.bankName,
+      accountNumber: d.accountNumber,
+      isDeleted: false,
+    }),
+  ]);
+
+  const account =
+    existing ??
+    new EmployeeBankAccount({
+      employee: employee._id,
+      user: employee.user ?? null,
+      bankName: d.bankName,
+      accountNumber: d.accountNumber,
+      createdBy: req.decidedBy ?? null,
+    });
+  account.set({
+    accountTitle: d.accountTitle,
+    accountType: d.accountType ?? account.accountType ?? 'savings',
+    ...(d.branchName ? { branchName: d.branchName } : {}),
+    ...(d.branchCode ? { branchCode: d.branchCode } : {}),
+    ...(d.iban ? { iban: d.iban } : {}),
+    isPrimary: true, // the model's save hook clears the flag on the others
+    status: 'verified',
+    verifiedAt: new Date(),
+    verifiedBy: req.decidedBy ?? null,
+    updatedBy: req.decidedBy ?? null,
+  });
+  await account.save();
+
+  if (previous && String(previous._id) !== String(account._id)) {
+    d.previousBankName = previous.bankName;
+    d.previousAccountNumber = previous.accountNumber;
+    (req as any).markModified?.('data');
+  }
+  return { appliedAt: new Date(), notes: `${account.bankName} is now the primary salary account` };
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -518,6 +603,7 @@ export const REQUEST_HANDLERS: Partial<
   attendance_correction: applyAttendanceCorrectionEffects,
   loan: applyLoanEffects,
   overtime: applyOvertimeEffects,   // ← NEW
+  bank_account: applyBankAccountEffects,
 };
 
 export async function runHandlerForApproval(
@@ -526,4 +612,18 @@ export async function runHandlerForApproval(
   const handler = REQUEST_HANDLERS[req.type];
   if (!handler) return null;
   return handler(req);
+}
+
+/**
+ * Effects that need the request to be saved as approved first, because the
+ * attendance rules read approved requests from the database.
+ */
+export async function runAfterApproval(req: IEmployeeRequest): Promise<void> {
+  if (req.type === 'break' && req.data.breakDate) {
+    // Raise that day's allowance (a future day picks it up when it starts).
+    await AttendanceSession.syncApprovedBreakMinutes(req.employee, req.data.breakDate);
+  }
+  if (req.type === 'permission' && req.data.permissionDate) {
+    await syncAttendanceDay(req.employee, toMidnightUTC(req.data.permissionDate));
+  }
 }
